@@ -19,8 +19,7 @@ your devices, and music that gets out of the way when somebody speaks.
 | **Star topology** | The host mixes every rider into every other rider's stream (N−1 summing). Mesh would break on hotspots with AP isolation |
 | **Mute** | Big glove-sized button. Propagates to everyone's roster in ~120 ms |
 | **Devices** | Pick the helmet/earbud output and the mic explicitly, because Chrome often keeps the phone's own mic |
-| **Music** | Local files, played inside the same AudioContext so it can be ducked |
-| **Ducking** | Drops to a level you choose when anyone speaks, returns to full after 700 ms of silence |
+| **Voice over music** | Receive-side mastering (presence lift, heavy compression, limiter) so riders stay legible over Spotify or YouTube Music |
 | **Voice front-end** | Wind detection, GTCRN denoise, Silero VAD, soft VOX gate (details below) |
 
 ## Two hardware limits worth knowing before you build on this
@@ -31,13 +30,42 @@ settings; the OS then exposes it to the browser as "the default mic" and "the
 default speaker". That is the only lever this app has, so it makes the most of
 it: device pickers, output routing via `setSinkId`, and a serious mic chain.
 
-**2. Music and a live mic share one narrowband link.** When the mic is open on a
+**2. A web page cannot touch another app's audio.** There is no browser API for
+audio focus. Ducking Spotify requires the Android flag
+`AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK`, which only a native app can request. What
+Android does when a mic opens — duck, pause, or nothing — is out of our hands.
+
+**3. Music and a live mic share one narrowband link.** When the mic is open on a
 classic Bluetooth headset, Android switches the link to HFP/SCO for the call.
 Music routed through it drops to call quality (8–16 kHz), and A2DP is
 unavailable. This is the headset's limitation, not the app's — but it means
 "music plus intercom" sounds like a phone call, not like Spotify.
 
 ---
+
+## Music from another app
+
+Your music keeps playing from its own app. This app does not play music and does
+not try to control it.
+
+Since the browser cannot duck another app, the lever left is the voice itself.
+"Voice over music" sits on the playback path and processes everything we play:
+
+| Stage | Effect |
+|---|---|
+| High-pass 110–130 Hz | removes mud and rumble that masks consonants |
+| Peaking +4 to +6.5 dB @ 2.6 kHz | presence lift, where intelligibility lives |
+| Compressor, 3:1 to 6:1 | pulls quiet riders up, keeps loud ones in check |
+| Limiter, −3 dBFS | never clips, never startles |
+
+`Off` is raw. `Balanced` is natural. `Cut-through` sits well above music level,
+which is what you want at speed with music on. Measured in the test: a quiet
+probe at −34 dBFS comes out **13× louder** in Cut-through than in Off, with the
+peak held at −10 dBFS by the limiter.
+
+If the music matters more than the helmet's mic, switch the microphone to the
+phone's own in **Devices**: the headset then stays on A2DP and music keeps its
+quality, at the cost of a worse mic position.
 
 ## Connecting
 
@@ -143,6 +171,8 @@ Both run headless Chrome with a fake microphone. Note the last limitation below.
   across two separate browser processes. The test therefore asserts on
   signalling, ICE, roster sync, mute propagation, RTP packet flow and send-side
   audio energy — everything up to the wire. Two real phones confirm the rest.
+- **Ducking is not ours to do.** If Android pauses your music when a ride starts,
+  that is the OS and the headset, not this app. The only fix is native.
 - **No host migration.** If the host phone dies, the ride ends and everyone
   re-pairs. That follows from there being no signalling server.
 - **Re-pairing after a drop.** An ICE restart needs a signalling channel, so a
@@ -156,8 +186,7 @@ Both run headless Chrome with a fake microphone. Note the last limitation below.
 
 ```
 src/audio/worklets/windgate.js   HPF, wind detector, VOX, limiter
-src/audio/engine.ts              AudioContext graph, program bus, devices, VAD
-src/audio/music.ts               media-element playback + ducking ramps
+src/audio/engine.ts              AudioContext graph, program bus, voice boost, VAD
 src/rtc/session.ts               host/rider session, star mix, roster channel
 src/rtc/signal.ts                SDP ⇄ deflated base64url ⇄ QR
 src/screens/                     lobby, join

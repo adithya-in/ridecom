@@ -1,4 +1,4 @@
-import type { MeterFrame } from '../audio/engine'
+import { VOICE_BOOST_OPTIONS, type MeterFrame, type VoiceBoostMode } from '../audio/engine'
 import type { RosterEntry } from '../rtc/session'
 
 export function MicIcon({ off = false, size = 22 }: { off?: boolean; size?: number }) {
@@ -126,145 +126,43 @@ export function MuteButton({ muted, onToggle }: { muted: boolean; onToggle: () =
   )
 }
 
-export interface MusicView {
-  track: string | null
-  playing: boolean
-  volume: number
-  count: number
-}
-
-export function NowPlaying({
-  music,
-  ducked,
-  duckEnabled,
-  duckAmount,
-  onToggle,
-  onPrev,
-  onNext,
-  onVolume,
-  onAdd,
-  onDuckEnabled,
-  onDuckAmount,
+export function VoiceOverMusic({
+  mode,
+  onChange,
 }: {
-  music: MusicView
-  ducked: boolean
-  duckEnabled: boolean
-  duckAmount: number
-  onToggle: () => void
-  onPrev: () => void
-  onNext: () => void
-  onVolume: (v: number) => void
-  onAdd: (files: FileList) => void
-  onDuckEnabled: (v: boolean) => void
-  onDuckAmount: (v: number) => void
+  mode: VoiceBoostMode
+  onChange: (m: VoiceBoostMode) => void
 }) {
-  const empty = music.count === 0
+  const active = VOICE_BOOST_OPTIONS.find((o) => o.value === mode) ?? VOICE_BOOST_OPTIONS[1]
   return (
-    <section className={`now-playing ${ducked ? 'is-ducked' : ''}`} aria-label="Music">
+    <section className="voice-card" aria-label="Voice over music">
       <header className="section-head">
-        <h2>Music</h2>
-        {!empty && (
-          <span className={`duck-pill ${ducked ? 'on' : ''}`}>
-            {ducked ? 'ducked' : duckEnabled ? 'auto-duck' : 'fixed'}
-          </span>
-        )}
+        <h2>Voice over music</h2>
+        <span className={`boost-pill ${mode === 'off' ? '' : 'on'}`}>
+          {mode === 'off' ? 'flat' : 'boosted'}
+        </span>
       </header>
 
-      {empty ? (
-        <label className="music-empty">
-          <input
-            type="file"
-            accept="audio/*"
-            multiple
-            onChange={(e) => e.target.files && onAdd(e.target.files)}
-          />
-          <span className="music-empty-icon">♪</span>
-          <span>
-            <b>Add music</b>
-            <small>Pick songs from this phone. They play through the helmet and duck automatically.</small>
-          </span>
-        </label>
-      ) : (
-        <>
-          <div className="np-main">
-            <div className="np-meta">
-              <span className="np-track" title={music.track ?? ''}>
-                {music.track}
-              </span>
-              <span className="np-sub">
-                {music.count > 1 ? `${music.count} tracks` : '1 track'}
-                {music.playing ? ' · playing' : ' · paused'}
-              </span>
-            </div>
-            <div className="np-controls">
-              <button type="button" className="icon-btn" onClick={onPrev} aria-label="Previous track">
-                <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                  <path d="M7 6v12M18 6l-8 6 8 6V6z" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" />
-                </svg>
-              </button>
-              <button
-                type="button"
-                className="play-btn"
-                onClick={onToggle}
-                aria-label={music.playing ? 'Pause' : 'Play'}
-              >
-                {music.playing ? (
-                  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    <rect x="7" y="5" width="3.5" height="14" rx="1" />
-                    <rect x="13.5" y="5" width="3.5" height="14" rx="1" />
-                  </svg>
-                ) : (
-                  <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    <path d="M8 5.5v13l11-6.5-11-6.5z" />
-                  </svg>
-                )}
-              </button>
-              <button type="button" className="icon-btn" onClick={onNext} aria-label="Next track">
-                <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                  <path d="M17 6v12M6 6l8 6-8 6V6z" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" />
-                </svg>
-              </button>
-            </div>
-          </div>
+      <div className="segmented segmented-block" role="radiogroup" aria-label="Speech boost">
+        {VOICE_BOOST_OPTIONS.map((o) => (
+          <button
+            key={o.value}
+            type="button"
+            role="radio"
+            aria-checked={mode === o.value}
+            className={mode === o.value ? 'is-active' : ''}
+            onClick={() => onChange(o.value)}
+          >
+            {o.label}
+          </button>
+        ))}
+      </div>
 
-          <div className="np-slider">
-            <span className="np-slider-label">Volume</span>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.01}
-              value={music.volume}
-              onChange={(e) => onVolume(Number(e.target.value))}
-              aria-label="Music volume"
-            />
-          </div>
-
-          <div className="duck-row">
-            <label className="duck-toggle">
-              <input
-                type="checkbox"
-                checked={duckEnabled}
-                onChange={(e) => onDuckEnabled(e.target.checked)}
-              />
-              <span className="duck-switch" aria-hidden="true" />
-              <span>Duck while talking</span>
-            </label>
-            <span className="duck-amount">{Math.round(duckAmount * 100)}%</span>
-          </div>
-          <input
-            className="duck-slider"
-            type="range"
-            min={0}
-            max={0.95}
-            step={0.05}
-            value={duckAmount}
-            disabled={!duckEnabled}
-            onChange={(e) => onDuckAmount(Number(e.target.value))}
-            aria-label="How far music drops while someone talks"
-          />
-        </>
-      )}
+      <p className="voice-note">{active.note}</p>
+      <p className="voice-fineprint">
+        Your music keeps playing from its own app. A web app cannot duck another app — only a
+        native app can ask Android for ducking focus — so this makes voices cut through instead.
+      </p>
     </section>
   )
 }

@@ -6,9 +6,10 @@ import {
   type CaptureOptions,
   type DenoiserKind,
   type MeterFrame,
+  type VoiceBoostMode,
   type VoiceParams,
 } from './audio/engine'
-import { MicStatus, MuteButton, NowPlaying, Roster, type MusicView } from './components/ride'
+import { MicStatus, MuteButton, Roster, VoiceOverMusic } from './components/ride'
 import { Qr, Scanner, Sheet } from './components/sheet'
 import { RideSession, type RosterEntry } from './rtc/session'
 import { JoinLink } from './screens/link'
@@ -75,10 +76,7 @@ export default function App() {
   const [muted, setMuted] = useState(false)
   const [roster, setRoster] = useState<RosterEntry[]>([])
 
-  const [music, setMusic] = useState<MusicView>({ track: null, playing: false, volume: 0.8, count: 0 })
-  const [duckEnabled, setDuckEnabled] = useState(() => load('ridecom.duck', true))
-  const [duckAmount, setDuckAmount] = useState(() => load('ridecom.duckAmount', 0.8))
-  const [ducked, setDucked] = useState(false)
+  const [boost, setBoost] = useState<VoiceBoostMode>(() => load('ridecom.boost', 'balanced'))
 
   const [sheet, setSheet] = useState<SheetKind>(null)
   const [offer, setOffer] = useState<string | null>(null)
@@ -91,8 +89,6 @@ export default function App() {
 
   const sessionRef = useRef<RideSession | null>(null)
   const scanTarget = useRef<'offer' | 'answer'>('offer')
-  const duckedRef = useRef(false)
-  const duckTimer = useRef<number | null>(null)
 
   /* ------------------------------------------------------------- engine --- */
 
@@ -114,23 +110,6 @@ export default function App() {
       sessionRef.current?.dispose()
     }
   }, [engine])
-
-  useEffect(() => {
-    if (!engine.music) return
-    const m = engine.music
-    const sync = () =>
-      setMusic({
-        track: m.current?.name ?? null,
-        playing: m.playing,
-        volume: m.volume,
-        count: m.tracks.length,
-      })
-    m.onChange = sync
-    sync()
-    return () => {
-      m.onChange = null
-    }
-  }, [engine, phase])
 
   const refreshDevices = useCallback(async () => {
     const [ins, outs] = await Promise.all([engine.listInputs(), engine.listOutputs()])
@@ -154,56 +133,12 @@ export default function App() {
     save('ridecom.denoiser', denoiser)
   }, [denoiser])
   useEffect(() => {
-    save('ridecom.duck', duckEnabled)
-  }, [duckEnabled])
+    save('ridecom.boost', boost)
+  }, [boost])
 
   useEffect(() => {
     ;(window as unknown as { __ridecomOffer: string | null }).__ridecomOffer = offer
   }, [offer])
-  useEffect(() => {
-    save('ridecom.duckAmount', duckAmount)
-  }, [duckAmount])
-
-  /* --------------------------------------------------------------- duck --- */
-
-  const remoteTalking = roster.some((r) => !r.self && r.speaking && !r.muted)
-  const localTalking = meter.speaking === 1 && !muted
-  const talking = duckEnabled && music.playing && (remoteTalking || localTalking)
-
-  useEffect(() => {
-    if (!engine.music) return
-    engine.music.duckLevel = Math.max(0, Math.min(1, 1 - duckAmount))
-  }, [engine, duckAmount, music.count])
-
-  useEffect(() => {
-    const m = engine.music
-    if (!m) return
-    if (talking) {
-      if (duckTimer.current !== null) {
-        window.clearTimeout(duckTimer.current)
-        duckTimer.current = null
-      }
-      if (!duckedRef.current) {
-        duckedRef.current = true
-        setDucked(true)
-        m.duck(true)
-      }
-    } else if (duckedRef.current && duckTimer.current === null) {
-      duckTimer.current = window.setTimeout(() => {
-        duckTimer.current = null
-        duckedRef.current = false
-        setDucked(false)
-        engine.music?.duck(false)
-      }, 700)
-    }
-  }, [talking, engine])
-
-  useEffect(
-    () => () => {
-      if (duckTimer.current !== null) window.clearTimeout(duckTimer.current)
-    },
-    [],
-  )
 
   useEffect(() => {
     sessionRef.current?.setLocalState({ speaking: meter.speaking === 1, muted })
@@ -227,8 +162,9 @@ export default function App() {
 
   const bootEngine = useCallback(async () => {
     await engine.start(capture, params, denoiser)
+    engine.setVoiceBoost(boost)
     await refreshDevices()
-  }, [engine, capture, params, denoiser, refreshDevices])
+  }, [engine, capture, params, denoiser, refreshDevices, boost])
 
   const beginHost = useCallback(async () => {
     setBusy(true)
@@ -296,8 +232,6 @@ export default function App() {
     setOffer(null)
     setAnswer(null)
     setMuted(false)
-    duckedRef.current = false
-    setDucked(false)
     await engine.stop()
   }, [engine])
 
@@ -485,18 +419,12 @@ export default function App() {
 
         <MicStatus meter={meter} muted={muted} />
 
-        <NowPlaying
-          music={music}
-          ducked={ducked}
-          duckEnabled={duckEnabled}
-          duckAmount={duckAmount}
-          onToggle={() => void engine.music?.toggle()}
-          onPrev={() => void engine.music?.prev()}
-          onNext={() => void engine.music?.next()}
-          onVolume={(v) => engine.music?.setVolume(v)}
-          onAdd={(files) => engine.music?.addFiles(files)}
-          onDuckEnabled={setDuckEnabled}
-          onDuckAmount={setDuckAmount}
+        <VoiceOverMusic
+          mode={boost}
+          onChange={(m) => {
+            setBoost(m)
+            engine.setVoiceBoost(m)
+          }}
         />
       </div>
 

@@ -79,7 +79,7 @@ export function Lobby({
       </div>
 
       <button type="button" className="text-btn" onClick={onSolo} disabled={busy}>
-        Ride solo — test audio and music
+        Ride solo — test your mic and levels
       </button>
 
       <footer className="lobby-foot">

@@ -6,11 +6,31 @@ import {
 } from '@sapphi-red/web-noise-suppressor'
 import { MicVAD } from '@ricky0123/vad-web'
 import { env as ortEnv } from 'onnxruntime-web/wasm'
-import { MusicPlayer } from './music'
 import windgateWorkletUrl from './worklets/windgate.js?url'
 
 export type DenoiserKind = 'gtcrn' | 'rnnoise' | 'none'
+export type VoiceBoostMode = 'off' | 'balanced' | 'strong'
+
+/**
+ * Receive-side mastering. We cannot duck Spotify or YouTube Music — no browser
+ * API reaches another app's audio — so the alternative is to make the voice
+ * win on merit: cut the mud, lift presence, compress hard, limit.
+ */
+const BOOST_PRESETS: Record<
+  VoiceBoostMode,
+  { hp: number; eq: number; label: string; threshold: number; ratio: number; makeup: number }
+> = {
+  off: { hp: 40, eq: 0, label: 'Off', threshold: 0, ratio: 1, makeup: 1 },
+  balanced: { hp: 110, eq: 4, label: 'Balanced', threshold: -22, ratio: 3, makeup: 1.5 },
+  strong: { hp: 130, eq: 6.5, label: 'Cut-through', threshold: -32, ratio: 6, makeup: 2.6 },
+}
 export type EngineState = 'idle' | 'starting' | 'running' | 'error'
+
+export const VOICE_BOOST_OPTIONS: { value: VoiceBoostMode; label: string; note: string }[] = [
+  { value: 'off', label: 'Off', note: 'Raw riders. Quietest, but speech can sit under the music.' },
+  { value: 'balanced', label: 'Balanced', note: 'Mud cut, presence lift, gentle compression.' },
+  { value: 'strong', label: 'Cut-through', note: 'Heavy compression and lift. Legible over loud music.' },
+]
 
 export interface CaptureOptions {
   deviceId?: string
@@ -114,7 +134,7 @@ export class VoiceEngine {
 
   ctx: AudioContext | null = null
   stream: MediaStream | null = null
-  music: MusicPlayer | null = null
+  boostMode: VoiceBoostMode = 'balanced'
 
   params: VoiceParams = { ...DEFAULT_PARAMS }
   denoiserKind: DenoiserKind = 'gtcrn'
@@ -135,6 +155,11 @@ export class VoiceEngine {
   private sink: GainNode | null = null
   private analyserIn: AnalyserNode | null = null
   private analyserOut: AnalyserNode | null = null
+  private boostHp: BiquadFilterNode | null = null
+  private boostEq: BiquadFilterNode | null = null
+  private boostComp: DynamicsCompressorNode | null = null
+  private boostMakeup: GainNode | null = null
+  private boostLimit: DynamicsCompressorNode | null = null
   private vad: VadHandle | null = null
   private wasmBinary: Record<DenoiserKind, ArrayBuffer | null> = {
     gtcrn: null,
@@ -254,9 +279,31 @@ export class VoiceEngine {
       this.analyserIn.connect(this.sink)
       this.analyserOut.connect(this.sink)
 
+      this.boostHp = ctx.createBiquadFilter()
+      this.boostHp.type = 'highpass'
+      this.boostHp.Q.value = 0.7
+      this.boostEq = ctx.createBiquadFilter()
+      this.boostEq.type = 'peaking'
+      this.boostEq.frequency.value = 2600
+      this.boostEq.Q.value = 1
+      this.boostComp = ctx.createDynamicsCompressor()
+      this.boostMakeup = ctx.createGain()
+      this.boostLimit = ctx.createDynamicsCompressor()
+      this.boostLimit.threshold.value = -3
+      this.boostLimit.knee.value = 0
+      this.boostLimit.ratio.value = 20
+      this.boostLimit.attack.value = 0.002
+      this.boostLimit.release.value = 0.12
+
       this.monitorGain.connect(this.programBus)
-      this.programBus.connect(this.programDest)
+      this.programBus.connect(this.boostHp)
+      this.boostHp.connect(this.boostEq)
+      this.boostEq.connect(this.boostComp)
+      this.boostComp.connect(this.boostMakeup)
+      this.boostMakeup.connect(this.boostLimit)
+      this.boostLimit.connect(this.programDest)
       this.programBus.connect(this.sink)
+      this.applyBoost()
 
       this.denoiser = await this.prepareDenoiser(ctx, denoiser)
       this.rewire()
@@ -266,7 +313,6 @@ export class VoiceEngine {
       this.outEl.srcObject = this.programDest.stream
       void this.outEl.play().catch(() => {})
 
-      this.music = new MusicPlayer(ctx, this.programBus)
       this.outEl.volume = 1
 
       await this.startVad(ctx)
@@ -382,6 +428,30 @@ export class VoiceEngine {
     this.gate?.port.postMessage({ type: 'mute', value: muted })
   }
 
+  setVoiceBoost(mode: VoiceBoostMode) {
+    this.boostMode = mode
+    this.applyBoost()
+  }
+
+  private applyBoost() {
+    const preset = BOOST_PRESETS[this.boostMode]
+    const ctx = this.ctx
+    if (!ctx || !this.boostHp || !this.boostEq || !this.boostComp || !this.boostMakeup) return
+    const now = ctx.currentTime
+    const smooth = (p: AudioParam, v: number) => {
+      p.cancelScheduledValues(now)
+      p.setTargetAtTime(v, now, 0.05)
+    }
+    smooth(this.boostHp.frequency, preset.hp)
+    smooth(this.boostEq.gain, preset.eq)
+    smooth(this.boostComp.threshold, preset.threshold)
+    smooth(this.boostComp.ratio, preset.ratio)
+    smooth(this.boostComp.knee, preset.ratio > 1 ? 12 : 0)
+    smooth(this.boostComp.attack, 0.004)
+    smooth(this.boostComp.release, 0.18)
+    smooth(this.boostMakeup.gain, preset.makeup)
+  }
+
   setMonitor(on: boolean) {
     if (!this.monitorGain || !this.ctx) return
     this.monitorGain.gain.setTargetAtTime(on ? 1 : 0, this.ctx.currentTime, 0.05)
@@ -432,8 +502,6 @@ export class VoiceEngine {
     this.vad = null
     this.vadReady = false
 
-    this.music?.dispose()
-    this.music = null
 
     this.outEl.pause()
     this.outEl.srcObject = null
@@ -457,6 +525,11 @@ export class VoiceEngine {
     this.sink = null
     this.analyserIn = null
     this.analyserOut = null
+    this.boostHp = null
+    this.boostEq = null
+    this.boostComp = null
+    this.boostMakeup = null
+    this.boostLimit = null
 
     if (this.state !== 'error') this.setState('idle')
   }

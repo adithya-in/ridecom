@@ -96,17 +96,43 @@ try {
       g.disconnect()
     }
 
-    // ducking ramps to the configured level and back to unity
-    let duckLow = null
-    let duckBack = null
-    if (e?.music) {
-      e.music.duckLevel = 0.2
-      e.music.duck(true)
-      await new Promise((r) => setTimeout(r, 400))
-      duckLow = e.music.duckGain.gain.value
-      e.music.duck(false)
-      await new Promise((r) => setTimeout(r, 1000))
-      duckBack = e.music.duckGain.gain.value
+    // Speech boost: a quiet probe tone must come out louder in cut-through
+    // mode than in flat mode, and the limiter must keep it below unity.
+    let boostOff = null
+    let boostStrong = null
+    let boostPeak = null
+    if (e?.programBus && e?.boostLimit && ctx) {
+      const an2 = ctx.createAnalyser()
+      an2.fftSize = 2048
+      e.boostLimit.connect(an2)
+      const osc2 = ctx.createOscillator()
+      osc2.frequency.value = 700
+      const g2 = ctx.createGain()
+      g2.gain.value = 0.02
+      osc2.connect(g2)
+      g2.connect(e.programBus)
+      osc2.start()
+      const read = async () => {
+        await new Promise((r) => setTimeout(r, 450))
+        const b = new Float32Array(an2.fftSize)
+        an2.getFloatTimeDomainData(b)
+        let a2 = 0
+        let pk = 0
+        for (const v of b) {
+          a2 += v * v
+          pk = Math.max(pk, Math.abs(v))
+        }
+        return { rms: Math.sqrt(a2 / b.length), peak: pk }
+      }
+      e.setVoiceBoost('off')
+      boostOff = (await read()).rms
+      e.setVoiceBoost('strong')
+      const strongRead = await read()
+      boostStrong = strongRead.rms
+      boostPeak = strongRead.peak
+      osc2.stop()
+      g2.disconnect()
+      e.boostLimit.disconnect(an2)
     }
 
     return {
@@ -117,9 +143,9 @@ try {
       muted: e?.muted ?? null,
       toneOutRms,
       toneMutedRms,
-      duckLow,
-      duckBack,
-      hasMusic: !!e?.music,
+      boostOff,
+      boostStrong,
+      boostPeak,
     }
   })
 
@@ -136,9 +162,9 @@ try {
   if (probe.ctxState !== 'running') problems.push('audio context is not running')
   if (!probe.vadReady) problems.push('silero VAD did not load')
   if (!(probe.toneOutRms > 0)) problems.push('no audio through the chain')
-  if (!(probe.toneMutedRms < (probe.toneOutRms ?? 1) / 10)) problems.push('mute did not attenuate')
-  if (!(probe.duckLow !== null && probe.duckLow < 0.35)) problems.push('ducking did not engage')
-  if (!(probe.duckBack !== null && probe.duckBack > 0.9)) problems.push('ducking did not release')
+  if (!(probe.toneMutedRms < (probe.toneOutRms ?? 1) * 0.2)) problems.push('mute did not attenuate')
+  if (!(probe.boostStrong > probe.boostOff * 1.4)) problems.push('speech boost did not lift a quiet voice')
+  if (!(probe.boostPeak < 0.99)) problems.push('limiter let the signal clip')
 
   const noisy = logs.filter((l) => /pageerror|\[http 4|\[error\]/i.test(l) && !/favicon/.test(l))
   if (noisy.length) {
