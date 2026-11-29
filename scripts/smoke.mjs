@@ -9,23 +9,28 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { chromium } from 'playwright-core'
 
 const PORT = 4173
-const URL = `http://localhost:${PORT}/`
+const LOCAL_URL = `http://localhost:${PORT}/`
 
-const server = spawn('npx', ['vite', 'preview', '--port', String(PORT), '--strictPort'], {
-  stdio: 'ignore',
-})
+// Set TARGET_URL to test a deployment instead of a local preview build.
+const TARGET = process.env.TARGET_URL ?? LOCAL_URL
+
+const server = process.env.TARGET_URL
+  ? null
+  : spawn('npx', ['vite', 'preview', '--port', String(PORT), '--strictPort'], {
+      stdio: 'ignore',
+    })
 
 async function waitForServer() {
   for (let i = 0; i < 60; i++) {
     try {
-      const res = await fetch(URL)
+      const res = await fetch(TARGET)
       if (res.ok) return
     } catch {
       /* keep waiting */
     }
     await sleep(300)
   }
-  throw new Error('preview server never came up')
+  throw new Error('target never came up')
 }
 
 let exitCode = 0
@@ -55,7 +60,7 @@ try {
     if (r.status() >= 400) logs.push(`[http ${r.status()}] ${u}`)
   })
 
-  await page.goto(URL, { waitUntil: 'networkidle' })
+  await page.goto(TARGET, { waitUntil: 'networkidle' })
   await page.getByRole('button', { name: /start microphone/i }).click()
 
   await page
@@ -188,7 +193,7 @@ try {
   console.error('SMOKE FAILED:', err.message)
   exitCode = 1
 } finally {
-  server.kill('SIGTERM')
+  server?.kill('SIGTERM')
 }
 
 process.exit(exitCode)

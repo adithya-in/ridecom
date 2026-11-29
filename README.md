@@ -1,5 +1,8 @@
 # RideCom — voice front-end
 
+**Live:** https://ridecom-lyart.vercel.app
+**Repo:** https://github.com/adithya-in/ridecom
+
 The audio half of a phone-to-phone motorcycle intercom: take a microphone that
 is being blasted by wind inside a helmet, work out when the rider is actually
 talking, and hand the network a clean, gated voice signal.
@@ -104,11 +107,25 @@ served from your own origin.
 
 ```bash
 npm run build && npm run smoke
+
+# or against the deployment
+TARGET_URL=https://ridecom-lyart.vercel.app npm run smoke
 ```
 
 Runs the built app in headless Chrome with a fake microphone and asserts that the
 worklet renders, GTCRN and Silero load, meters move, and mute actually mutes.
 Writes `smoke.png`.
+
+### Deploying
+
+Vercel builds with `npm run build` and serves `dist/`. The worklet and model
+assets under `public/` are committed on purpose: they are copied from
+`node_modules` by `postinstall`, and committing them keeps a deploy working even
+if that lifecycle script is skipped by a build cache.
+
+```bash
+vercel deploy --prod
+```
 
 ---
 
