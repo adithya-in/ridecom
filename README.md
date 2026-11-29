@@ -127,6 +127,12 @@ if that lifecycle script is skipped by a build cache.
 vercel deploy --prod
 ```
 
+**Push-to-deploy:** the repo is not yet linked, because `vercel git connect`
+requires the Vercel GitHub App and `vercel tokens add` returns 403 for this team.
+Connect it once in the dashboard — *Project → Settings → Git → Connect
+Repository* — and every push to `main` will deploy. After that, remove the manual
+`vercel deploy` habit so you don't double-deploy.
+
 ---
 
 ## Tuning by ear
