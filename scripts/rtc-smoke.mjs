@@ -67,6 +67,7 @@ try {
   await host.getByRole('button', { name: /host a ride/i }).click()
   await host.locator('.live-pill').waitFor({ timeout: 30000 })
 
+  await host.waitForFunction(() => Boolean(window.__ridecomOffer), null, { timeout: 30000 })
   const offer = await host.evaluate(() => window.__ridecomOffer)
   if (!offer) throw new Error('host produced no invite code')
 
