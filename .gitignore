@@ -28,3 +28,7 @@ dist-ssr
 
 # Test artefacts
 smoke.png
+
+# test artefacts
+smoke-*.png
+shot-*.png

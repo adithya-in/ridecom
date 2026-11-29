@@ -212,6 +212,7 @@ class WindGateProcessor extends AudioWorkletProcessor {
       flatness: 0,
       gate: 1,
       vad: 0,
+      speaking: 0,
       clipping: 0,
     };
 
@@ -483,6 +484,7 @@ class WindGateProcessor extends AudioWorkletProcessor {
       const m = this.metrics;
       m.gate = this.gain;
       m.vad = vadFresh ? this.vadProb : this.speaking ? 1 : 0;
+      m.speaking = this.speaking ? 1 : 0;
       m.peak = this.blockPeak;
       const meanPower = this.meterSamples > 0 ? this.meterSum / this.meterSamples : 0;
       m.rms = 10 * Math.log10(meanPower + 1e-12);

@@ -5,19 +5,18 @@ import {
   VoiceEngine,
   type CaptureOptions,
   type DenoiserKind,
-  type EngineState,
   type MeterFrame,
   type VoiceParams,
 } from './audio/engine'
-import { MeterHistory } from './audio/history'
-import { Card, MeterBar, Segmented, Slider, Switch } from './components/ui'
-import { Spectrum, Timeline } from './components/Visuals'
+import { MicStatus, MuteButton, NowPlaying, Roster, type MusicView } from './components/ride'
+import { Qr, Scanner, Sheet } from './components/sheet'
+import { RideSession, type RosterEntry } from './rtc/session'
+import { JoinLink } from './screens/link'
+import { Lobby } from './screens/lobby'
+import { Segmented, Slider, Switch } from './components/ui'
 
-const DEFAULT_CAPTURE: CaptureOptions = {
-  echoCancellation: true,
-  noiseSuppression: false,
-  autoGainControl: false,
-}
+type Phase = 'lobby' | 'joining' | 'ride'
+type SheetKind = null | 'invite' | 'devices' | 'voice' | 'scan-offer' | 'scan-answer'
 
 const EMPTY_METER: MeterFrame = {
   rms: -90,
@@ -29,40 +28,77 @@ const EMPTY_METER: MeterFrame = {
   flatness: 0,
   gate: 1,
   vad: 0,
+  speaking: 0,
   clipping: 0,
 }
 
-const dbTo01 = (db: number) => Math.max(0, Math.min(1, (db + 60) / 60))
+const DEFAULT_CAPTURE: CaptureOptions = {
+  echoCancellation: true,
+  noiseSuppression: false,
+  autoGainControl: false,
+}
+
+function load<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key)
+    return raw ? (JSON.parse(raw) as T) : fallback
+  } catch {
+    return fallback
+  }
+}
+
+function save(key: string, value: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value))
+  } catch {
+    /* storage may be unavailable */
+  }
+}
 
 export default function App() {
   const [engine] = useState(() => new VoiceEngine())
-  const history = useMemo(() => new MeterHistory(), [])
-  const audioRef = useRef<HTMLAudioElement | null>(null)
-  const wakeRef = useRef<{ release: () => Promise<void> } | null>(null)
 
-  const [state, setState] = useState<EngineState>('idle')
+  const [phase, setPhase] = useState<Phase>('lobby')
+  const [role, setRole] = useState<'host' | 'rider' | null>(null)
+  const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [vadReady, setVadReady] = useState(false)
-  const [meter, setMeter] = useState<MeterFrame>(EMPTY_METER)
+  const [status, setStatus] = useState('')
 
-  const [capture, setCapture] = useState<CaptureOptions>(DEFAULT_CAPTURE)
-  const [params, setParams] = useState<VoiceParams>({ ...DEFAULT_PARAMS })
-  const [preset, setPreset] = useState<keyof typeof PRESETS>('helmet')
-  const [denoiser, setDenoiser] = useState<DenoiserKind>('gtcrn')
+  const [name, setName] = useState(() => load('ridecom.name', ''))
+  const [capture, setCapture] = useState<CaptureOptions>(() => load('ridecom.capture', DEFAULT_CAPTURE))
+  const [params, setParams] = useState<VoiceParams>(() => ({ ...DEFAULT_PARAMS, ...load('ridecom.params', {}) }))
+  const [preset, setPreset] = useState<keyof typeof PRESETS>(() => load('ridecom.preset', 'helmet'))
+  const [denoiser, setDenoiser] = useState<DenoiserKind>(() => load('ridecom.denoiser', 'gtcrn'))
+  const [monitor, setMonitor] = useState(false)
+
+  const [meter, setMeter] = useState<MeterFrame>(EMPTY_METER)
+  const [muted, setMuted] = useState(false)
+  const [roster, setRoster] = useState<RosterEntry[]>([])
+
+  const [music, setMusic] = useState<MusicView>({ track: null, playing: false, volume: 0.8, count: 0 })
+  const [duckEnabled, setDuckEnabled] = useState(() => load('ridecom.duck', true))
+  const [duckAmount, setDuckAmount] = useState(() => load('ridecom.duckAmount', 0.8))
+  const [ducked, setDucked] = useState(false)
+
+  const [sheet, setSheet] = useState<SheetKind>(null)
+  const [offer, setOffer] = useState<string | null>(null)
+  const [answer, setAnswer] = useState<string | null>(null)
 
   const [inputs, setInputs] = useState<MediaDeviceInfo[]>([])
   const [outputs, setOutputs] = useState<MediaDeviceInfo[]>([])
+  const [micId, setMicId] = useState<string>('')
   const [outputId, setOutputId] = useState<string>('')
 
-  const [monitor, setMonitor] = useState(false)
-  const [muted, setMuted] = useState(false)
+  const sessionRef = useRef<RideSession | null>(null)
+  const scanTarget = useRef<'offer' | 'answer'>('offer')
+  const duckedRef = useRef(false)
+  const duckTimer = useRef<number | null>(null)
 
-  const running = state === 'running' || state === 'starting'
+  /* ------------------------------------------------------------- engine --- */
 
   useEffect(() => {
     let lastUi = 0
     engine.onMeter = (m) => {
-      history.push(m)
       const now = performance.now()
       if (now - lastUi > 110) {
         lastUi = now
@@ -70,20 +106,31 @@ export default function App() {
       }
     }
     engine.onState = (s, err) => {
-      setState(s)
-      setError(err ?? null)
-      if (s !== 'running') {
-        setMeter(EMPTY_METER)
-        history.clear()
-      }
+      if (s === 'error') setError(err ?? 'Audio engine failed')
     }
-    engine.onVadReady = setVadReady
-    if (audioRef.current) engine.attachOutput(audioRef.current)
     ;(window as unknown as { __ridecom: VoiceEngine }).__ridecom = engine
     return () => {
       void engine.stop()
+      sessionRef.current?.dispose()
     }
-  }, [engine, history])
+  }, [engine])
+
+  useEffect(() => {
+    if (!engine.music) return
+    const m = engine.music
+    const sync = () =>
+      setMusic({
+        track: m.current?.name ?? null,
+        playing: m.playing,
+        volume: m.volume,
+        count: m.tracks.length,
+      })
+    m.onChange = sync
+    sync()
+    return () => {
+      m.onChange = null
+    }
+  }, [engine, phase])
 
   const refreshDevices = useCallback(async () => {
     const [ins, outs] = await Promise.all([engine.listInputs(), engine.listOutputs()])
@@ -91,431 +138,552 @@ export default function App() {
     setOutputs(outs)
   }, [engine])
 
-  const requestWake = useCallback(async () => {
-    try {
-      if ('wakeLock' in navigator) {
-        const wl = await (navigator as Navigator & {
-          wakeLock: { request: (t: string) => Promise<{ release: () => Promise<void> }> }
-        }).wakeLock.request('screen')
-        wakeRef.current = wl
+  useEffect(() => {
+    save('ridecom.name', name)
+  }, [name])
+  useEffect(() => {
+    save('ridecom.capture', capture)
+  }, [capture])
+  useEffect(() => {
+    save('ridecom.params', params)
+  }, [params])
+  useEffect(() => {
+    save('ridecom.preset', preset)
+  }, [preset])
+  useEffect(() => {
+    save('ridecom.denoiser', denoiser)
+  }, [denoiser])
+  useEffect(() => {
+    save('ridecom.duck', duckEnabled)
+  }, [duckEnabled])
+
+  useEffect(() => {
+    ;(window as unknown as { __ridecomOffer: string | null }).__ridecomOffer = offer
+  }, [offer])
+  useEffect(() => {
+    save('ridecom.duckAmount', duckAmount)
+  }, [duckAmount])
+
+  /* --------------------------------------------------------------- duck --- */
+
+  const remoteTalking = roster.some((r) => !r.self && r.speaking && !r.muted)
+  const localTalking = meter.speaking === 1 && !muted
+  const talking = duckEnabled && music.playing && (remoteTalking || localTalking)
+
+  useEffect(() => {
+    if (!engine.music) return
+    engine.music.duckLevel = Math.max(0, Math.min(1, 1 - duckAmount))
+  }, [engine, duckAmount, music.count])
+
+  useEffect(() => {
+    const m = engine.music
+    if (!m) return
+    if (talking) {
+      if (duckTimer.current !== null) {
+        window.clearTimeout(duckTimer.current)
+        duckTimer.current = null
       }
-    } catch {
-      /* wake lock is best effort */
+      if (!duckedRef.current) {
+        duckedRef.current = true
+        setDucked(true)
+        m.duck(true)
+      }
+    } else if (duckedRef.current && duckTimer.current === null) {
+      duckTimer.current = window.setTimeout(() => {
+        duckTimer.current = null
+        duckedRef.current = false
+        setDucked(false)
+        engine.music?.duck(false)
+      }, 700)
+    }
+  }, [talking, engine])
+
+  useEffect(
+    () => () => {
+      if (duckTimer.current !== null) window.clearTimeout(duckTimer.current)
+    },
+    [],
+  )
+
+  useEffect(() => {
+    sessionRef.current?.setLocalState({ speaking: meter.speaking === 1, muted })
+  }, [meter.speaking, muted])
+
+  /* -------------------------------------------------------------- start --- */
+
+  const wireSession = useCallback((s: RideSession) => {
+    s.onRoster = (r) => {
+      setRoster(r)
+      if (s.role === 'rider') {
+        setPhase('ride')
+        setSheet(null)
+        setStatus('connected')
+      }
+    }
+    s.onStatus = (text) => setStatus(text)
+    s.onLog = (line) => console.debug('[rtc]', line)
+    ;(window as unknown as { __ridecomSession: RideSession }).__ridecomSession = s
+  }, [])
+
+  const bootEngine = useCallback(async () => {
+    await engine.start(capture, params, denoiser)
+    await refreshDevices()
+  }, [engine, capture, params, denoiser, refreshDevices])
+
+  const beginHost = useCallback(async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      await bootEngine()
+      const s = new RideSession(engine, 'host')
+      s.name = name.trim() || 'Host'
+      wireSession(s)
+      sessionRef.current = s
+      setRole('host')
+      setPhase('ride')
+      const code = await s.createInvite()
+      setOffer(code)
+      setSheet('invite')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }, [bootEngine, engine, name, wireSession])
+
+  const beginJoin = useCallback(async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      await bootEngine()
+      const s = new RideSession(engine, 'rider')
+      s.name = name.trim() || 'Rider'
+      wireSession(s)
+      sessionRef.current = s
+      setRole('rider')
+      setPhase('joining')
+      setStatus('scan the host’s code')
+      scanTarget.current = 'offer'
+      setSheet('scan-offer')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }, [bootEngine, engine, name, wireSession])
+
+  const beginSolo = useCallback(async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      await bootEngine()
+      setRole(null)
+      setPhase('ride')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }, [bootEngine])
+
+  const leave = useCallback(async () => {
+    sessionRef.current?.dispose()
+    sessionRef.current = null
+    setRoster([])
+    setRole(null)
+    setPhase('lobby')
+    setSheet(null)
+    setOffer(null)
+    setAnswer(null)
+    setMuted(false)
+    duckedRef.current = false
+    setDucked(false)
+    await engine.stop()
+  }, [engine])
+
+  const addRider = useCallback(async () => {
+    const s = sessionRef.current
+    if (!s) return
+    try {
+      setBusy(true)
+      const code = await s.createInvite()
+      setOffer(code)
+      setSheet('invite')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
     }
   }, [])
 
-  const start = useCallback(async () => {
-    setError(null)
-    try {
-      await requestWake()
-      await engine.start(capture, params, denoiser)
-      await refreshDevices()
-      if (audioRef.current) {
-        engine.attachOutput(audioRef.current)
-        if (monitor) engine.setMonitor(true)
+  const handleScan = useCallback(
+    async (code: string) => {
+      const s = sessionRef.current
+      if (!s) return
+      const target = scanTarget.current
+      setSheet(null)
+      try {
+        if (target === 'answer') {
+          await s.acceptAnswer(code)
+          setOffer(null)
+          setStatus('connecting…')
+        } else {
+          const reply = await s.joinWithOffer(code)
+          setAnswer(reply)
+          setStatus('waiting for the host to scan')
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err))
+        setSheet(target === 'answer' ? 'invite' : 'scan-offer')
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    }
-  }, [capture, denoiser, engine, monitor, params, refreshDevices, requestWake])
+    },
+    [],
+  )
 
-  const stop = useCallback(async () => {
-    await engine.stop()
-    void wakeRef.current?.release().catch(() => {})
-    wakeRef.current = null
-    setMonitor(false)
-    setMuted(false)
+  const toggleMute = useCallback(() => {
+    setMuted((prev) => {
+      engine.setMuted(!prev)
+      return !prev
+    })
   }, [engine])
 
-  const updateParams = (patch: Partial<VoiceParams>) => {
-    setParams((prev) => ({ ...prev, ...patch }))
-    engine.updateParams(patch)
+  const updateParams = useCallback(
+    (patch: Partial<VoiceParams>) => {
+      setParams((prev) => ({ ...prev, ...patch }))
+      engine.updateParams(patch)
+    },
+    [engine],
+  )
+
+  const applyPreset = useCallback(
+    (key: keyof typeof PRESETS) => {
+      setPreset(key)
+      const next = { ...PRESETS[key].params }
+      setParams(next)
+      engine.updateParams(next)
+    },
+    [engine],
+  )
+
+  const pickMic = useCallback(
+    async (id: string) => {
+      setMicId(id)
+      if (!id) return
+      try {
+        await engine.setInputDevice(id)
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
+    },
+    [engine],
+  )
+
+  const pickOutput = useCallback(
+    async (id: string) => {
+      setOutputId(id)
+      if (!id) return
+      try {
+        await engine.setOutputDevice(id)
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err))
+      }
+    },
+    [engine],
+  )
+
+  /* --------------------------------------------------------------- view --- */
+
+  const selfEntry: RosterEntry = {
+    id: 'self',
+    name: name.trim() || 'You',
+    speaking: meter.speaking === 1 && !muted,
+    muted,
+    self: true,
+    status: 'connected',
+  }
+  const displayRoster = useMemo(
+    () => (roster.length ? roster : [selfEntry]),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [roster, selfEntry.name, selfEntry.speaking, selfEntry.muted],
+  )
+
+  const micLabel = inputs.find((d) => d.deviceId === micId)?.label || 'Default mic'
+  const outLabel = outputs.find((d) => d.deviceId === outputId)?.label || 'Default output'
+
+  const openScanner = (target: 'offer' | 'answer') => {
+    scanTarget.current = target
+    setSheet(target === 'answer' ? 'scan-answer' : 'scan-offer')
   }
 
-  const applyPreset = (key: keyof typeof PRESETS) => {
-    setPreset(key)
-    const next = { ...PRESETS[key].params }
-    setParams(next)
-    engine.updateParams(next)
+  if (phase === 'lobby') {
+    return (
+      <div className="shell">
+        <Lobby
+          name={name}
+          onName={setName}
+          onHost={() => void beginHost()}
+          onJoin={() => void beginJoin()}
+          onSolo={() => void beginSolo()}
+          busy={busy}
+          error={error}
+        />
+      </div>
+    )
   }
 
-  const changeMonitor = (on: boolean) => {
-    setMonitor(on)
-    engine.setMonitor(on)
+  if (phase === 'joining') {
+    return (
+      <div className="shell">
+        <JoinLink
+          answer={answer}
+          status={status || 'scan the host’s code'}
+          busy={busy}
+          onScan={() => openScanner('offer')}
+          onCancel={() => void leave()}
+          onPasteOffer={(code) => void handleScan(code)}
+        />
+        <Sheet open={sheet === 'scan-offer'} title="Scan the host" onClose={() => setSheet(null)}>
+          <Scanner onCode={(code) => void handleScan(code)} onError={setError} />
+        </Sheet>
+      </div>
+    )
   }
-
-  const changeMute = (on: boolean) => {
-    setMuted(on)
-    engine.setMuted(on)
-  }
-
-  const analysers = engine.getAnalysers()
-  const latency = engine.getLatencyBudget()
 
   return (
-    <div className="app">
-      <audio ref={audioRef} playsInline />
-
-      <header className="topbar">
-        <div className="brand">
-          <span className="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none">
-              <path
-                d="M4 17V9a3 3 0 0 1 3-3h4l3 4h3a3 3 0 0 1 3 3v4"
-                stroke="currentColor"
-                strokeWidth="1.6"
-                strokeLinecap="round"
-              />
-              <circle cx="7" cy="18" r="2.2" stroke="currentColor" strokeWidth="1.6" />
-              <circle cx="17" cy="18" r="2.2" stroke="currentColor" strokeWidth="1.6" />
-            </svg>
-          </span>
-          <div>
-            <h1>RideCom</h1>
-            <p>voice front-end lab</p>
-          </div>
+    <div className="shell">
+      <header className="ride-bar">
+        <div className="live-pill">
+          <span className={`live-dot ${role ? 'on' : ''}`} aria-hidden="true" />
+          {role === 'host' ? 'Hosting' : role === 'rider' ? 'Joined' : 'Solo'}
+          <span className="live-sep">·</span>
+          {displayRoster.length} {displayRoster.length === 1 ? 'rider' : 'riders'}
         </div>
-
-        <div className="topbar-right">
-          <span className={`pill pill-${state}`}>
-            <span className="dot" />
-            {state}
-          </span>
-          <button
-            type="button"
-            className={running ? 'btn btn-ghost' : 'btn btn-primary'}
-            onClick={() => void (running ? stop() : start())}
-            disabled={state === 'starting'}
-          >
-            {state === 'starting' ? 'Opening mic…' : running ? 'Stop' : 'Start microphone'}
-          </button>
-        </div>
+        <button type="button" className="icon-btn" onClick={() => setSheet('voice')} aria-label="Settings">
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="1.7" />
+            <path
+              d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.56V21a2 2 0 1 1-4 0v-.11a1.7 1.7 0 0 0-1.11-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1H3a2 2 0 1 1 0-4h.11A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6h.05a1.7 1.7 0 0 0 1-1.56V3a2 2 0 1 1 4 0v.11a1.7 1.7 0 0 0 1 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.05a1.7 1.7 0 0 0 1.56 1H21a2 2 0 1 1 0 4h-.11a1.7 1.7 0 0 0-1.49 1z"
+              stroke="currentColor"
+              strokeWidth="1.4"
+            />
+          </svg>
+        </button>
       </header>
 
       {error && (
-        <div className="banner banner-error">
-          <strong>Audio engine error.</strong> {error}
-        </div>
+        <button type="button" className="alert alert-dismiss" onClick={() => setError(null)}>
+          {error}
+        </button>
       )}
 
-      <main className="layout">
-        <Card
-          title="Live signal"
-          aside={
-            <span className={`tag ${vadReady ? 'tag-good' : 'tag-muted'}`}>
-              {vadReady ? 'Silero VAD v5' : running ? 'energy VAD fallback' : 'VAD idle'}
+      <div className="ride-scroll">
+        <Roster
+          riders={displayRoster}
+          onAddRider={() => void addRider()}
+          canAdd={role === 'host'}
+        />
+
+        <MicStatus meter={meter} muted={muted} />
+
+        <NowPlaying
+          music={music}
+          ducked={ducked}
+          duckEnabled={duckEnabled}
+          duckAmount={duckAmount}
+          onToggle={() => void engine.music?.toggle()}
+          onPrev={() => void engine.music?.prev()}
+          onNext={() => void engine.music?.next()}
+          onVolume={(v) => engine.music?.setVolume(v)}
+          onAdd={(files) => engine.music?.addFiles(files)}
+          onDuckEnabled={setDuckEnabled}
+          onDuckAmount={setDuckAmount}
+        />
+      </div>
+
+      <div className="dock">
+        <div className="chips">
+          <button type="button" className="chip" onClick={() => setSheet('devices')}>
+            <span className="chip-icon">🎧</span>
+            <span className="chip-text">
+              <b>Output</b>
+              <small>{outLabel}</small>
             </span>
-          }
-        >
-          <div className="meters">
-            <MeterBar
-              label="Input"
-              value={dbTo01(meter.rms)}
-              readout={`${meter.rms.toFixed(1)} dB`}
-            />
-            <MeterBar
-              label="Wind buffet"
-              value={meter.wind}
-              tone={meter.wind > 0.55 ? 'bad' : meter.wind > 0.3 ? 'warn' : 'good'}
-              readout={`${Math.round(meter.wind * 100)}%`}
-            />
-            <MeterBar
-              label="Speech"
-              value={meter.vad}
-              tone="good"
-              readout={`${Math.round(meter.vad * 100)}%`}
-            />
-            <MeterBar
-              label="Gate"
-              value={meter.gate}
-              readout={`${(20 * Math.log10(Math.max(meter.gate, 1e-4))).toFixed(0)} dB`}
-            />
-          </div>
+          </button>
+          <button type="button" className="chip" onClick={() => setSheet('devices')}>
+            <span className="chip-icon">🎙</span>
+            <span className="chip-text">
+              <b>Mic</b>
+              <small>{micLabel}</small>
+            </span>
+          </button>
+        </div>
+        <MuteButton muted={muted} onToggle={toggleMute} />
+      </div>
 
-          <div className="visuals">
-            <div className="visual-block">
-              <div className="visual-head">
-                <span>Spectrum</span>
-                <span className="legend">
-                  <i className="sw sw-input" /> input <i className="sw sw-output" /> output
-                </span>
-              </div>
-              <Spectrum input={analysers.input} output={analysers.output} running={running} />
-            </div>
-            <div className="visual-block">
-              <div className="visual-head">
-                <span>Last 12 s</span>
-                <span className="legend mono">
-                  lowRatio {meter.lowRatio.toFixed(2)} · tilt {meter.tilt.toFixed(1)} dB/bin · r²{' '}
-                  {meter.r2.toFixed(2)}
-                </span>
-              </div>
-              <Timeline history={history} />
-            </div>
-          </div>
-        </Card>
+      {/* invite sheet (host) */}
+      <Sheet
+        open={sheet === 'invite'}
+        title="Invite a rider"
+        subtitle="They scan this, then you scan their reply."
+        onClose={() => setSheet(null)}
+      >
+        <div className="invite-qr">{offer ? <Qr text={offer} size={300} /> : <div className="qr-skeleton" />}</div>
+        <p className="sheet-note">
+          Keep this screen bright. The code is the whole handshake — no internet, no server.
+        </p>
+        <button type="button" className="btn-primary btn-wide" onClick={() => openScanner('answer')}>
+          Scan their reply
+        </button>
+      </Sheet>
 
-        <div className="grid-2">
-          <Card title="Capture">
-            <div className="field">
-              <label className="field-label" htmlFor="mic">
-                Microphone
-              </label>
-              <select
-                id="mic"
-                value={capture.deviceId ?? ''}
-                onChange={(e) => setCapture({ ...capture, deviceId: e.target.value || undefined })}
-              >
-                <option value="">System default</option>
-                {inputs.map((d, i) => (
-                  <option key={d.deviceId} value={d.deviceId}>
-                    {d.label || `Input ${i + 1}`}
-                  </option>
-                ))}
-              </select>
-              <p className="hint">
-                Pair the helmet unit or TWS earbuds in the phone's Bluetooth settings first, then pick
-                their mic here. The browser will not show the helmet as a separate device — only the
-                mic the OS exposes.
-              </p>
-            </div>
+      {/* scanner sheets */}
+      <Sheet open={sheet === 'scan-answer'} title="Scan the rider's reply" onClose={() => setSheet('invite')}>
+        <Scanner onCode={(code) => void handleScan(code)} onError={setError} />
+      </Sheet>
+      <Sheet open={sheet === 'scan-offer'} title="Scan the host" onClose={() => setSheet(null)}>
+        <Scanner onCode={(code) => void handleScan(code)} onError={setError} />
+      </Sheet>
 
-            <div className="switches">
-              <Switch
-                label="Echo cancellation"
-                hint="Keep on. Your own earpieces feed back into the mic inside a helmet."
-                checked={capture.echoCancellation}
-                onChange={(v) => setCapture({ ...capture, echoCancellation: v })}
-              />
-              <Switch
-                label="Browser noise suppression"
-                hint="Off. It fights the neural suppressor and sounds metallic when stacked."
-                checked={capture.noiseSuppression}
-                onChange={(v) => setCapture({ ...capture, noiseSuppression: v })}
-              />
-              <Switch
-                label="Auto gain"
-                hint="Off by default — it pumps hard on wind gusts."
-                checked={capture.autoGainControl}
-                onChange={(v) => setCapture({ ...capture, autoGainControl: v })}
-              />
-            </div>
+      {/* devices */}
+      <Sheet open={sheet === 'devices'} title="Audio devices" subtitle="Paired in the phone's Bluetooth settings" onClose={() => setSheet(null)}>
+        <label className="field">
+          <span className="field-label">Helmet / earbuds (output)</span>
+          <select value={outputId} onChange={(e) => void pickOutput(e.target.value)}>
+            <option value="">System default</option>
+            {outputs.map((d, i) => (
+              <option key={d.deviceId} value={d.deviceId}>
+                {d.label || `Output ${i + 1}`}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="field">
+          <span className="field-label">Microphone</span>
+          <select value={micId} onChange={(e) => void pickMic(e.target.value)}>
+            <option value="">System default</option>
+            {inputs.map((d, i) => (
+              <option key={d.deviceId} value={d.deviceId}>
+                {d.label || `Input ${i + 1}`}
+              </option>
+            ))}
+          </select>
+        </label>
+        <p className="sheet-note">
+          Chrome often keeps using the phone's own mic even with a headset connected. If riders say
+          you sound distant, switch the mic here.
+        </p>
+        <Switch
+          label="Hear yourself"
+          hint="Routes your processed voice back to the output. Headphones only."
+          checked={monitor}
+          onChange={(v) => {
+            setMonitor(v)
+            engine.setMonitor(v)
+          }}
+        />
+      </Sheet>
 
-            <Segmented
-              label="Neural suppressor"
-              value={denoiser}
-              options={[
-                { value: 'gtcrn', label: 'GTCRN' },
-                { value: 'rnnoise', label: 'RNNoise' },
-                { value: 'none', label: 'Off' },
-              ]}
-              onChange={(v) => {
-                setDenoiser(v)
-                engine.setDenoiser(v)
-              }}
-            />
+      {/* voice tuning */}
+      <Sheet open={sheet === 'voice'} title="Voice" subtitle="Tune it in the helmet, at speed" onClose={() => setSheet(null)}>
+        <Segmented
+          label="Preset"
+          value={preset}
+          options={Object.entries(PRESETS).map(([k, p]) => ({ value: k as keyof typeof PRESETS, label: p.label }))}
+          onChange={applyPreset}
+        />
+        <p className="sheet-note">{PRESETS[preset].note}</p>
 
-            <Segmented
-              label="Preset"
-              value={preset}
-              options={Object.entries(PRESETS).map(([k, p]) => ({
-                value: k as keyof typeof PRESETS,
-                label: p.label,
-              }))}
-              onChange={applyPreset}
-            />
-            <p className="hint">{PRESETS[preset].note}</p>
-          </Card>
+        <Segmented
+          label="Suppressor"
+          value={denoiser}
+          options={[
+            { value: 'gtcrn', label: 'GTCRN' },
+            { value: 'rnnoise', label: 'RNNoise' },
+            { value: 'none', label: 'Off' },
+          ]}
+          onChange={(v) => {
+            setDenoiser(v)
+            engine.setDenoiser(v)
+          }}
+        />
 
-          <Card title="Monitor & output">
-            <Switch
-              label="Hear processed audio"
-              hint="Route the cleaned signal to this device. Use headphones — speakers will howl."
-              checked={monitor}
-              onChange={changeMonitor}
-              disabled={!running}
-            />
-            <Switch
-              label="Mute transmit"
-              hint="Silences everything sent to other riders."
-              checked={muted}
-              onChange={changeMute}
-              disabled={!running}
-            />
-
-            <div className="field">
-              <label className="field-label" htmlFor="out">
-                Playback device
-              </label>
-              <select
-                id="out"
-                value={outputId}
-                onChange={(e) => {
-                  setOutputId(e.target.value)
-                  if (e.target.value) {
-                    void engine.setOutputDevice(e.target.value).catch(() => {})
-                  }
-                }}
-                disabled={outputs.length === 0}
-              >
-                <option value="">System default</option>
-                {outputs.map((d, i) => (
-                  <option key={d.deviceId} value={d.deviceId}>
-                    {d.label || `Output ${i + 1}`}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="stats">
-              <div>
-                <span>Sample rate</span>
-                <b>{latency ? `${latency.sampleRate / 1000} kHz` : '—'}</b>
-              </div>
-              <div>
-                <span>Base latency</span>
-                <b>{latency ? `${Math.round(latency.base * 1000)} ms` : '—'}</b>
-              </div>
-              <div>
-                <span>Wind cut</span>
-                <b>{params.shelfDepthDb} dB</b>
-              </div>
-              <div>
-                <span>Gate floor</span>
-                <b>{params.gateFloorDb} dB</b>
-              </div>
-            </div>
-          </Card>
+        <div className="sliders">
+          <Slider
+            label="Wind cut depth"
+            value={params.shelfDepthDb}
+            min={0}
+            max={30}
+            step={1}
+            unit=" dB"
+            onChange={(v) => updateParams({ shelfDepthDb: v })}
+          />
+          <Slider
+            label="Wind sensitivity"
+            value={params.windSensitivity}
+            min={0}
+            max={2}
+            step={0.05}
+            format={(v) => v.toFixed(2)}
+            onChange={(v) => updateParams({ windSensitivity: v })}
+          />
+          <Slider
+            label="Presence (TWS)"
+            value={params.clarityDb}
+            min={0}
+            max={8}
+            step={0.5}
+            unit=" dB"
+            onChange={(v) => updateParams({ clarityDb: v })}
+          />
+          <Slider
+            label="Gate floor"
+            value={params.gateFloorDb}
+            min={-40}
+            max={0}
+            step={1}
+            unit=" dB"
+            onChange={(v) => updateParams({ gateFloorDb: v })}
+          />
+          <Slider
+            label="Rumble high-pass"
+            value={params.highpassHz}
+            min={60}
+            max={220}
+            step={5}
+            unit=" Hz"
+            onChange={(v) => updateParams({ highpassHz: v })}
+          />
+          <Slider
+            label="Release"
+            value={params.releaseMs}
+            min={60}
+            max={600}
+            step={10}
+            unit=" ms"
+            onChange={(v) => updateParams({ releaseMs: v })}
+          />
         </div>
 
-        <Card title="Voice shaping" aside={<span className="tag tag-muted">tune by ear, then save</span>}>
-          <div className="sliders">
-            <Slider
-              label="Rumble high-pass"
-              value={params.highpassHz}
-              min={60}
-              max={220}
-              step={5}
-              unit=" Hz"
-              onChange={(v) => updateParams({ highpassHz: v })}
-            />
-            <Slider
-              label="Wind cut corner"
-              value={params.shelfHz}
-              min={150}
-              max={700}
-              step={10}
-              unit=" Hz"
-              onChange={(v) => updateParams({ shelfHz: v })}
-            />
-            <Slider
-              label="Wind cut depth"
-              value={params.shelfDepthDb}
-              min={0}
-              max={30}
-              step={1}
-              unit=" dB"
-              onChange={(v) => updateParams({ shelfDepthDb: v })}
-            />
-            <Slider
-              label="Wind sensitivity"
-              value={params.windSensitivity}
-              min={0}
-              max={2}
-              step={0.05}
-              onChange={(v) => updateParams({ windSensitivity: v })}
-              format={(v) => v.toFixed(2)}
-            />
-            <Slider
-              label="Presence lift (TWS)"
-              value={params.clarityDb}
-              min={0}
-              max={8}
-              step={0.5}
-              unit=" dB"
-              onChange={(v) => updateParams({ clarityDb: v })}
-            />
-            <Slider
-              label="Gate floor"
-              value={params.gateFloorDb}
-              min={-40}
-              max={0}
-              step={1}
-              unit=" dB"
-              onChange={(v) => updateParams({ gateFloorDb: v })}
-            />
-            <Slider
-              label="Attack"
-              value={params.attackMs}
-              min={5}
-              max={60}
-              step={1}
-              unit=" ms"
-              onChange={(v) => updateParams({ attackMs: v })}
-            />
-            <Slider
-              label="Release"
-              value={params.releaseMs}
-              min={60}
-              max={600}
-              step={10}
-              unit=" ms"
-              onChange={(v) => updateParams({ releaseMs: v })}
-            />
-            <Slider
-              label="Hangover"
-              value={params.hangoverMs}
-              min={50}
-              max={800}
-              step={10}
-              unit=" ms"
-              onChange={(v) => updateParams({ hangoverMs: v })}
-            />
-            <Slider
-              label="Speech open threshold"
-              value={params.openThreshold}
-              min={0.1}
-              max={0.9}
-              step={0.01}
-              onChange={(v) => updateParams({ openThreshold: v })}
-              format={(v) => v.toFixed(2)}
-            />
-            <Slider
-              label="Speech close threshold"
-              value={params.closeThreshold}
-              min={0.05}
-              max={0.8}
-              step={0.01}
-              onChange={(v) => updateParams({ closeThreshold: v })}
-              format={(v) => v.toFixed(2)}
-            />
-          </div>
+        <Switch
+          label="Hard gate"
+          hint="Total silence between phrases, at the cost of clipped word onsets."
+          checked={params.hardGate}
+          onChange={(v) => updateParams({ hardGate: v })}
+        />
+        <Switch
+          label="Echo cancellation"
+          hint="Keep on. Earpieces feed back into the mic inside a helmet."
+          checked={capture.echoCancellation}
+          onChange={(v) => {
+            setCapture({ ...capture, echoCancellation: v })
+            setError('Restart the ride for capture changes to apply.')
+          }}
+        />
 
-          <Switch
-            label="Hard gate"
-            hint="Full silence between phrases. Cleaner on a busy channel, but clips the first syllable and removes room tone."
-            checked={params.hardGate}
-            onChange={(v) => updateParams({ hardGate: v })}
-          />
-
-          <div className="note">
-            <strong>What runs where.</strong> Rumble high-pass and the wind shelf are computed per
-            sample in an AudioWorklet. Wind is detected from low-band dominance plus a least-squares
-            line fit on the 94–750 Hz log spectrum, following the single-channel wind model of Nelke
-            (2016) and the line-fit statistic in US7895036. The neural stage is GTCRN (2024, MIT), a
-            48 kHz successor to RNNoise, which is kept as a fallback. Speech decisions come from
-            Silero VAD v5 at 32 ms frames; the worklet falls back to an RMS gate if the model cannot
-            load.
-          </div>
-        </Card>
-      </main>
-
-      <footer className="foot">
-        <p>
-          The browser cannot open the helmet's Bluetooth link. Pair the helmet in the OS, then let
-          the OS route audio here. Everything above is the part the web app actually controls.
-        </p>
-      </footer>
+        <button type="button" className="btn-danger btn-wide" onClick={() => void leave()}>
+          End ride
+        </button>
+      </Sheet>
     </div>
   )
 }

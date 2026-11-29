@@ -1,194 +1,166 @@
-# RideCom — voice front-end
+# RideCom
 
-**Live:** https://ridecom-lyart.vercel.app
-**Repo:** https://github.com/adithya-in/ridecom
+**Live:** https://ridecom-lyart.vercel.app · **Repo:** https://github.com/adithya-in/ridecom
 
-The audio half of a phone-to-phone motorcycle intercom: take a microphone that
-is being blasted by wind inside a helmet, work out when the rider is actually
-talking, and hand the network a clean, gated voice signal.
+A helmet intercom that runs in the browser. One rider hosts, everyone else joins
+over that phone's Wi-Fi hotspot, and each rider's own helmet or earbuds provide
+the mic and speakers. No server, no data plan, no account.
 
-This repo currently contains **the voice front-end and a tuning lab**. The
-WebRTC transport, QR pairing and offline PWA shell are not built yet — see
-[Next](#next).
+The home screen is the ride: who is here, who is talking, one big mute button,
+your devices, and music that gets out of the way when somebody speaks.
 
 ---
 
-## The constraint that shapes everything
+## What actually works
 
-A web app **cannot** talk to a helmet's Bluetooth link. Web Bluetooth is BLE
-GATT only — no A2DP, no HFP, no LE Audio. The helmet must be paired in Android
-or iOS settings; the OS then presents it to the browser as "the default mic" and
-"the default speaker".
-
-That means the app controls exactly one thing: whatever audio arrives from
-`getUserMedia`. That is what this code is good at.
-
-Second constraint: classic Bluetooth headsets use HFP for the mic, so the
-transport is 8–16 kHz mono and adds roughly 100–200 ms each way. Budget
-**250–400 ms one-way** end to end. This is a conversational intercom, not a
-safety channel.
-
----
-
-## What the pipeline does
-
-```
-mic ──► DC block ──► HPF 90 Hz ──► presence EQ ──► dynamic low shelf ──► VOX gain ──► limiter ──► GTCRN ──► out
-                          │                              ▲
-                          └──► wind detector ────────────┘
-                                     │
-Silero VAD ─────────────────────────►┘  (probabilities posted from the main thread)
-```
-
-All of stages 1–5 run per sample inside one AudioWorklet
-(`src/audio/worklets/windgate.js`), so nothing on the main thread can glitch the
-signal.
-
-| Stage | Algorithm | Why |
-|---|---|---|
-| Rumble | 2nd-order Butterworth HPF, 90 Hz (RBJ cookbook) | Engine and road rumble saturate the encoder and trigger false VOX |
-| Presence | Peaking biquad, 2.5 kHz | TWS earbuds inside a helmet sound occluded; this restores consonant energy |
-| Wind | Dynamic one-pole low-band split, cut depth driven by the wind score | Wind is non-stationary; a static HPF either misses gusts or eats the voice |
-| Denoise | **GTCRN** (2024, MIT) | 48 kHz successor to RNNoise, ~200 kB wasm, much better on non-stationary noise |
-| Denoise fallback | **RNNoise 0.2** (BSD-3) | Kept switchable for A/B and for devices where GTCRN misbehaves |
-| Speech | **Silero VAD v5** (ONNX, 32 ms frames) | Far more robust than energy gating under wind |
-| Gate | Hysteretic soft VOX, 15 ms attack / 180 ms release, 250 ms hangover | Soft gain instead of hard mute, so word onsets are not clipped |
-| Fallback VOX | Hysteretic RMS gate in the worklet | Used automatically if the model cannot load |
-
-### How wind is detected
-
-Plain spectral subtraction is known to fail on wind, because wind is broadband,
-low-frequency and highly non-stationary. The literature converges on *detecting*
-wind explicitly and switching in a different response. This implementation
-follows the single-channel wind model (Nelke, RWTH Aachen, 2016) and the
-line-fit statistic in US7895036:
-
-1. **Low-band dominance** — energy below 300 Hz over total energy. Wind is
-   almost entirely there.
-2. **Log-spectrum tilt** — least-squares line fit over bins covering 94–750 Hz,
-   in dB. A wind buffet gives a steep negative slope.
-3. **Fit quality (r²)** — a buffet is well described by a straight line; speech
-   harmonics are not.
-4. **Clip ratio** — a saturated mic capsule means the rider is shouting or the
-   wind is winning.
-
-Those combine into a 0–1 score, smoothed with a 120 ms exponential average, which
-drives the shelf depth. The score is discounted slightly while Silero reports
-speech, since vowels also carry strong low formants.
-
-Multi-band spectral subtraction scored best in the motorcycle ASR study
-(Mporas et al., 2009); the neural stage supersedes it here, but the insight that
-a *cascade* beats any single stage still holds — which is why the wind detector,
-the neural suppressor and the VAD are separate.
-
----
-
-## Running it
-
-```bash
-npm install          # also copies worklet/model assets into public/
-npm run dev          # http://localhost:5173
-```
-
-`getUserMedia` needs a secure context. `localhost` counts, a LAN IP does not.
-
-**Testing on an Android phone** — reverse the port so the phone sees it as
-`localhost`:
-
-```bash
-adb reverse tcp:5173 tcp:5173
-# then open http://localhost:5173 in Chrome on the phone
-```
-
-Or deploy it anywhere over HTTPS. Nothing here phones home; all models are
-served from your own origin.
-
-### Smoke test
-
-```bash
-npm run build && npm run smoke
-
-# or against the deployment
-TARGET_URL=https://ridecom-lyart.vercel.app npm run smoke
-```
-
-Runs the built app in headless Chrome with a fake microphone and asserts that the
-worklet renders, GTCRN and Silero load, meters move, and mute actually mutes.
-Writes `smoke.png`.
-
-### Deploying
-
-Vercel builds with `npm run build` and serves `dist/`. The worklet and model
-assets under `public/` are committed on purpose: they are copied from
-`node_modules` by `postinstall`, and committing them keeps a deploy working even
-if that lifecycle script is skipped by a build cache.
-
-```bash
-vercel deploy --prod
-```
-
-**Push-to-deploy:** the repo is not yet linked, because `vercel git connect`
-requires the Vercel GitHub App and `vercel tokens add` returns 403 for this team.
-Connect it once in the dashboard — *Project → Settings → Git → Connect
-Repository* — and every push to `main` will deploy. After that, remove the manual
-`vercel deploy` habit so you don't double-deploy.
-
----
-
-## Tuning by ear
-
-The lab exists because every threshold here is wrong by default for *someone's*
-helmet. Start the mic, enable **Hear processed audio**, put on the actual helmet
-and open a window.
-
-| Symptom | Knob |
+| | |
 |---|---|
-| Voice is thin / honky | Lower **Rumble high-pass**, reduce **Wind cut depth** |
-| Wind still roars when stationary in wind | Raise **Wind cut depth**, raise **Wind sensitivity** |
-| Wind gusts punch through | Raise **Wind sensitivity**, lower **Wind cut corner** |
-| Words get chopped at the start | Lower **Speech open threshold**, raise **Attack** (or turn off **Hard gate**) |
-| Gate never closes between phrases | Raise **Gate floor** toward 0 dB, or enable **Hard gate** |
-| TWS earbuds sound muffled | Raise **Presence lift** |
-| Constant hiss/chatter between phrases | Lower **Gate floor** (e.g. −24 dB) |
+| **Host / join** | Host shows a QR, rider scans it, host scans the reply. Pure SDP over QR — no signalling server, works with no internet |
+| **Star topology** | The host mixes every rider into every other rider's stream (N−1 summing). Mesh would break on hotspots with AP isolation |
+| **Mute** | Big glove-sized button. Propagates to everyone's roster in ~120 ms |
+| **Devices** | Pick the helmet/earbud output and the mic explicitly, because Chrome often keeps the phone's own mic |
+| **Music** | Local files, played inside the same AudioContext so it can be ducked |
+| **Ducking** | Drops to a level you choose when anyone speaks, returns to full after 700 ms of silence |
+| **Voice front-end** | Wind detection, GTCRN denoise, Silero VAD, soft VOX gate (details below) |
 
-If the wind score sits high while you are *not* speaking, the detector is
-working. If it drops to zero during a real gust, raise sensitivity.
+## Two hardware limits worth knowing before you build on this
 
-**A windsock or foam cover matters more than any of this code.** A bare mic
-capsule in 60 km/h airflow clips before the DSP ever sees a clean sample.
+**1. A web app cannot open the helmet's Bluetooth link.** Web Bluetooth is BLE
+GATT only — no A2DP, no HFP, no LE Audio. Pair the helmet in Android/iOS
+settings; the OS then exposes it to the browser as "the default mic" and "the
+default speaker". That is the only lever this app has, so it makes the most of
+it: device pickers, output routing via `setSinkId`, and a serious mic chain.
+
+**2. Music and a live mic share one narrowband link.** When the mic is open on a
+classic Bluetooth headset, Android switches the link to HFP/SCO for the call.
+Music routed through it drops to call quality (8–16 kHz), and A2DP is
+unavailable. This is the headset's limitation, not the app's — but it means
+"music plus intercom" sounds like a phone call, not like Spotify.
 
 ---
+
+## Connecting
+
+The host is an access point with no internet, so there is nowhere to put a
+signalling server. The session description travels by QR:
+
+```
+host:   offer  ──QR──▶  rider
+rider:  answer ──QR──▶  host
+```
+
+The offer is compressed (`deflate`) and stripped of IPv6 candidates and extra
+codecs before encoding, which takes ~2.5 kB of SDP down to ~1.1 kB — the
+difference between a code that scans and one that does not. Both sides wait for
+ICE gathering to finish before rendering, so the code is complete the moment it
+appears.
+
+Audio never touches the internet: `iceServers` is empty and only host candidates
+are used, because everyone is on the same subnet.
+
+One rider at a time. "Add a rider" generates a fresh offer per person, which
+keeps the state machine and the QR small.
+
+---
+
+## The voice front-end
+
+```
+mic → DC block → HPF 90 Hz → presence EQ → dynamic low shelf → VOX gate → limiter → GTCRN → out
+                        │                        ▲
+                        └── wind detector ───────┘
+Silero VAD ─────────────┴─── probabilities, from the main thread
+```
+
+Per-sample work happens in one AudioWorklet, so main-thread jank cannot glitch
+the audio.
+
+| Stage | Algorithm |
+|---|---|
+| Rumble | 2nd-order Butterworth HPF at 90 Hz (RBJ cookbook) |
+| Presence | Peaking biquad at 2.5 kHz, for occluded TWS mics |
+| Wind | Dynamic low-band split, cut depth driven by a wind score |
+| Denoise | **GTCRN** (MIT, 2024), 48 kHz, with **RNNoise 0.2** as a switchable fallback |
+| Speech | **Silero VAD v5**, 32 ms frames, ONNX |
+| Gate | Hysteretic soft VOX, 15 ms attack / 180 ms release / 250 ms hangover |
+
+**How wind is detected.** Spectral subtraction is documented to fail on wind
+because it is broadband, low-frequency and non-stationary. The literature
+converges on detecting wind and switching response, so this follows the
+single-channel wind model (Nelke, RWTH Aachen, 2016) and the line-fit statistic
+in US7895036:
+
+1. low-band dominance — energy below 300 Hz over total
+2. log-spectrum tilt — least-squares line fit over 94–750 Hz
+3. fit quality (r²) — a buffet is a straight line, speech harmonics are not
+4. clip ratio — a saturated capsule
+
+Combined into a 0–1 score, smoothed over 120 ms, driving the shelf depth. The
+score is discounted while Silero reports speech, since vowels carry strong low
+formants too.
+
+The multi-band spectral subtraction result from the motorcycle ASR study
+(Mporas et al., 2009) still holds: a cascade beats any single stage, which is
+why wind detection, the neural suppressor and the VAD stay separate.
+
+---
+
+## Running
+
+```bash
+npm install            # also copies worklet + model assets into public/
+npm run dev            # http://localhost:5173
+```
+
+`getUserMedia` needs a secure context. `localhost` counts; a LAN IP does not.
+
+**On an Android phone**, reverse the port so the phone sees `localhost`:
+
+```bash
+adb reverse tcp:5173 tcp:5173   # open http://localhost:5173 in Chrome on the phone
+```
+
+Two real phones on one hotspot is the only honest test of this product. To try
+it without a second phone, open two browser tabs and use the "Paste the code
+instead" fields.
+
+### Tests
+
+```bash
+npm run smoke       # one page: audio graph, models, mute, ducking ramps
+npm run test:rtc    # two pages: offer/answer, ICE, roster, mute sync, RTP
+TARGET_URL=https://ridecom-lyart.vercel.app npm run test:rtc
+```
+
+Both run headless Chrome with a fake microphone. Note the last limitation below.
+
+---
+
+## Known limits
+
+- **Audibility cannot be verified headless.** Received WebRTC audio decodes to
+  silence in headless Chrome on macOS, even for a plain `getUserMedia` track
+  across two separate browser processes. The test therefore asserts on
+  signalling, ICE, roster sync, mute propagation, RTP packet flow and send-side
+  audio energy — everything up to the wire. Two real phones confirm the rest.
+- **No host migration.** If the host phone dies, the ride ends and everyone
+  re-pairs. That follows from there being no signalling server.
+- **Re-pairing after a drop.** An ICE restart needs a signalling channel, so a
+  failed link means rescanning.
+- **The host does the mixing.** Three or four riders is fine; eight would cook a
+  mid-range phone.
+- **iOS** works for the network layer but Bluetooth mic routing through Safari
+  is unverified, and `BarcodeDetector` is missing (jsQR covers it, more slowly).
 
 ## Layout
 
 ```
-src/audio/worklets/windgate.js   the DSP: HPF, wind detector, VOX, limiter
-src/audio/engine.ts              AudioContext graph, denoiser swap, VAD wiring
-src/audio/history.ts             meter ring buffer for the timeline
-src/components/                  meters, spectrum, timeline, controls
-scripts/copy-assets.mjs          pulls worklets + models into public/
-scripts/smoke.mjs                headless end-to-end check
+src/audio/worklets/windgate.js   HPF, wind detector, VOX, limiter
+src/audio/engine.ts              AudioContext graph, program bus, devices, VAD
+src/audio/music.ts               media-element playback + ducking ramps
+src/rtc/session.ts               host/rider session, star mix, roster channel
+src/rtc/signal.ts                SDP ⇄ deflated base64url ⇄ QR
+src/screens/                     lobby, join
+src/components/                  roster, mute, now-playing, sheets, scanner
+scripts/                         asset copy, smoke tests
 ```
-
-Assets are served from `/dsp` (GTCRN, RNNoise, wasm) and `/vad` (Silero,
-onnxruntime wasm). They cannot be bundled — an AudioWorklet loads by URL and the
-package's export map does not survive a `?url` suffix, so they are copied
-verbatim.
-
----
-
-## Next
-
-The voice front-end is the hard part and the part worth validating first. What
-is still missing, in the order I would build it:
-
-1. **WebRTC star topology.** Each rider opens one peer connection to the host;
-   the host mixes N−1 inbound streams per rider with
-   `MediaStreamAudioDestinationNode`. Mesh will not survive hotspot AP isolation.
-2. **Offline pairing.** `gzip(SDP) → base64url → QR`. Host shows an offer per
-   slot, rider scans, host scans the answer. Grant the mic *before* creating the
-   offer or Chrome mDNS-obfuscates the ICE host candidates.
-3. **PWA shell.** Cache the app once at home; it then runs with no data at all.
-   This is the only way to get a secure context on a LAN with no internet.
-4. **Ducking.** Attenuate inbound audio while the local VAD says you are
-   talking — the standard trick for earbuds that sit 2 cm from the mic.

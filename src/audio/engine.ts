@@ -6,20 +6,8 @@ import {
 } from '@sapphi-red/web-noise-suppressor'
 import { MicVAD } from '@ricky0123/vad-web'
 import { env as ortEnv } from 'onnxruntime-web/wasm'
+import { MusicPlayer } from './music'
 import windgateWorkletUrl from './worklets/windgate.js?url'
-
-/*
- * The package ships its worklets and models behind an export map that does not
- * survive a `?url` suffix, and an AudioWorklet cannot fetch a bundled module.
- * Both are copied verbatim into /public/dsp by scripts/copy-assets.mjs, which
- * also keeps the wasm next to the worklet so relative resolution still works.
- */
-const DSP_PATH = '/dsp'
-const GTCRN_WORKLET = `${DSP_PATH}/gtcrn.worklet.js`
-const GTCRN_WASM = `${DSP_PATH}/gtcrn.wasm`
-const RNNOISE_WORKLET = `${DSP_PATH}/rnnoise.worklet.js`
-const RNNOISE_WASM = `${DSP_PATH}/rnnoise.wasm`
-const RNNOISE_SIMD_WASM = `${DSP_PATH}/rnnoise_simd.wasm`
 
 export type DenoiserKind = 'gtcrn' | 'rnnoise' | 'none'
 export type EngineState = 'idle' | 'starting' | 'running' | 'error'
@@ -56,6 +44,7 @@ export interface MeterFrame {
   flatness: number
   gate: number
   vad: number
+  speaking: number
   clipping: number
 }
 
@@ -76,13 +65,13 @@ export const DEFAULT_PARAMS: VoiceParams = {
 
 export const PRESETS: Record<string, { label: string; note: string; params: VoiceParams }> = {
   helmet: {
-    label: 'Helmet intercom',
-    note: 'Firm bass cut and a moderate gate. The safe starting point for a helmet unit with a boom mic.',
+    label: 'Helmet unit',
+    note: 'Firm bass cut, moderate gate. Boom mic on a full-face helmet.',
     params: { ...DEFAULT_PARAMS },
   },
   tws: {
-    label: 'TWS earbuds in helmet',
-    note: 'Occluded, muffled mic. More presence lift, tighter gate, deeper rumble cut.',
+    label: 'TWS earbuds',
+    note: 'Occluded, muffled mic. More presence lift and a tighter gate.',
     params: {
       ...DEFAULT_PARAMS,
       highpassHz: 120,
@@ -95,7 +84,7 @@ export const PRESETS: Record<string, { label: string; note: string; params: Voic
     },
   },
   open: {
-    label: 'Open mic, no helmet',
+    label: 'No helmet',
     note: 'Quiet environment. Light touch so it stays natural.',
     params: {
       ...DEFAULT_PARAMS,
@@ -103,11 +92,16 @@ export const PRESETS: Record<string, { label: string; note: string; params: Voic
       shelfDepthDb: 10,
       windSensitivity: 0.6,
       gateFloorDb: -24,
-      clarityDb: 0,
     },
   },
 }
 
+const DSP_PATH = '/dsp'
+const GTCRN_WORKLET = `${DSP_PATH}/gtcrn.worklet.js`
+const GTCRN_WASM = `${DSP_PATH}/gtcrn.wasm`
+const RNNOISE_WORKLET = `${DSP_PATH}/rnnoise.worklet.js`
+const RNNOISE_WASM = `${DSP_PATH}/rnnoise.wasm`
+const RNNOISE_SIMD_WASM = `${DSP_PATH}/rnnoise_simd.wasm`
 const VAD_ASSET_PATH = '/vad/'
 
 interface VadHandle {
@@ -120,32 +114,40 @@ export class VoiceEngine {
 
   ctx: AudioContext | null = null
   stream: MediaStream | null = null
-
-  private source: MediaStreamAudioSourceNode | null = null
-  private gate: AudioWorkletNode | null = null
-  private denoiser: AudioWorkletNode | null = null
-  private cleanDest: MediaStreamAudioDestinationNode | null = null
-  private rawDest: MediaStreamAudioDestinationNode | null = null
-  private sink: GainNode | null = null
-
-  private analyserIn: AnalyserNode | null = null
-  private analyserOut: AnalyserNode | null = null
-
-  private vad: VadHandle | null = null
-  private outputEl: HTMLAudioElement | null = null
+  music: MusicPlayer | null = null
 
   params: VoiceParams = { ...DEFAULT_PARAMS }
   denoiserKind: DenoiserKind = 'gtcrn'
   vadReady = false
+  muted = false
 
   onMeter: ((m: MeterFrame) => void) | null = null
   onState: ((s: EngineState, err?: string | null) => void) | null = null
   onVadReady: ((ok: boolean) => void) | null = null
 
+  private source: MediaStreamAudioSourceNode | null = null
+  private gate: AudioWorkletNode | null = null
+  private denoiser: AudioWorkletNode | null = null
+  private cleanDest: MediaStreamAudioDestinationNode | null = null
+  private programBus: GainNode | null = null
+  private programDest: MediaStreamAudioDestinationNode | null = null
+  private monitorGain: GainNode | null = null
+  private sink: GainNode | null = null
+  private analyserIn: AnalyserNode | null = null
+  private analyserOut: AnalyserNode | null = null
+  private vad: VadHandle | null = null
   private wasmBinary: Record<DenoiserKind, ArrayBuffer | null> = {
     gtcrn: null,
     rnnoise: null,
     none: null,
+  }
+
+  private outEl: HTMLAudioElement
+
+  constructor() {
+    this.outEl = new Audio()
+    this.outEl.autoplay = true
+    this.outEl.setAttribute('playsinline', 'true')
   }
 
   private setState(s: EngineState, err: string | null = null) {
@@ -155,13 +157,13 @@ export class VoiceEngine {
   }
 
   async listInputs(): Promise<MediaDeviceInfo[]> {
-    const devices = await navigator.mediaDevices.enumerateDevices()
-    return devices.filter((d) => d.kind === 'audioinput')
+    const all = await navigator.mediaDevices.enumerateDevices()
+    return all.filter((d) => d.kind === 'audioinput')
   }
 
   async listOutputs(): Promise<MediaDeviceInfo[]> {
-    const devices = await navigator.mediaDevices.enumerateDevices()
-    return devices.filter((d) => d.kind === 'audiooutput')
+    const all = await navigator.mediaDevices.enumerateDevices()
+    return all.filter((d) => d.kind === 'audiooutput')
   }
 
   private async prepareDenoiser(ctx: AudioContext, kind: DenoiserKind) {
@@ -171,10 +173,7 @@ export class VoiceEngine {
         await ctx.audioWorklet.addModule(GTCRN_WORKLET)
         this.wasmBinary.gtcrn = await loadGtcrn({ url: GTCRN_WASM })
       }
-      return new GtcrnWorkletNode(ctx, {
-        maxChannels: 1,
-        wasmBinary: this.wasmBinary.gtcrn!,
-      })
+      return new GtcrnWorkletNode(ctx, { maxChannels: 1, wasmBinary: this.wasmBinary.gtcrn! })
     }
     if (!this.wasmBinary.rnnoise) {
       await ctx.audioWorklet.addModule(RNNOISE_WORKLET)
@@ -183,10 +182,7 @@ export class VoiceEngine {
         simdUrl: RNNOISE_SIMD_WASM,
       })
     }
-    return new RnnoiseWorkletNode(ctx, {
-      maxChannels: 1,
-      wasmBinary: this.wasmBinary.rnnoise!,
-    })
+    return new RnnoiseWorkletNode(ctx, { maxChannels: 1, wasmBinary: this.wasmBinary.rnnoise! })
   }
 
   async start(opts: CaptureOptions, params: VoiceParams, denoiser: DenoiserKind) {
@@ -199,16 +195,15 @@ export class VoiceEngine {
       const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' })
       this.ctx = ctx
       if (ctx.state === 'suspended') await ctx.resume()
-
       if (ctx.sampleRate !== 48000) {
         throw new Error(
-          `This device opened the audio context at ${ctx.sampleRate} Hz. The denoisers need 48 kHz.`,
+          `Device opened audio at ${ctx.sampleRate} Hz; the denoisers need 48 kHz.`,
         )
       }
 
       await ctx.audioWorklet.addModule(windgateWorkletUrl)
 
-      const constraints: MediaStreamConstraints = {
+      const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           deviceId: opts.deviceId ? { exact: opts.deviceId } : undefined,
           channelCount: 1,
@@ -217,8 +212,7 @@ export class VoiceEngine {
           autoGainControl: opts.autoGainControl,
         },
         video: false,
-      }
-      const stream = await navigator.mediaDevices.getUserMedia(constraints)
+      })
       this.stream = stream
 
       const source = ctx.createMediaStreamSource(stream)
@@ -238,19 +232,15 @@ export class VoiceEngine {
       gate.port.onmessage = (e) => {
         const d = e.data
         if (!d) return
-        if (d.type === 'meter') {
-          this.onMeter?.(d as MeterFrame)
-        } else if (d.type === 'ready') {
-          console.info('[windgate] processor ready at', d.sampleRate, 'Hz')
-        } else if (d.type === 'started') {
-          console.info('[windgate] rendering')
-        }
+        if (d.type === 'meter') this.onMeter?.(d as MeterFrame)
       }
 
       this.cleanDest = ctx.createMediaStreamDestination()
-      this.rawDest = ctx.createMediaStreamDestination()
+      this.programDest = ctx.createMediaStreamDestination()
+      this.programBus = ctx.createGain()
+      this.monitorGain = ctx.createGain()
+      this.monitorGain.gain.value = 0
 
-      // Analysers need a path to a sink or Chrome may not pull them.
       this.sink = ctx.createGain()
       this.sink.gain.value = 0
       this.sink.connect(ctx.destination)
@@ -264,11 +254,22 @@ export class VoiceEngine {
       this.analyserIn.connect(this.sink)
       this.analyserOut.connect(this.sink)
 
+      this.monitorGain.connect(this.programBus)
+      this.programBus.connect(this.programDest)
+      this.programBus.connect(this.sink)
+
       this.denoiser = await this.prepareDenoiser(ctx, denoiser)
       this.rewire()
 
-      await this.startVad(ctx)
+      // Everything the app plays leaves through one element, so the output
+      // device can be switched in one place.
+      this.outEl.srcObject = this.programDest.stream
+      void this.outEl.play().catch(() => {})
 
+      this.music = new MusicPlayer(ctx, this.programBus)
+      this.outEl.volume = 1
+
+      await this.startVad(ctx)
       this.setState('running')
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
@@ -279,14 +280,12 @@ export class VoiceEngine {
   }
 
   private rewire() {
-    const ctx = this.ctx
     const source = this.source
     const gate = this.gate
     const cleanDest = this.cleanDest
-    const rawDest = this.rawDest
-    if (!ctx || !source || !gate || !cleanDest || !rawDest) return
+    const monitorGain = this.monitorGain
+    if (!source || !gate || !cleanDest || !monitorGain) return
 
-    // tear down previous denoiser links
     try {
       this.denoiser?.disconnect()
     } catch {
@@ -305,7 +304,7 @@ export class VoiceEngine {
 
     source.connect(gate)
     source.connect(this.analyserIn!)
-    source.connect(rawDest)
+    gate.connect(monitorGain)
 
     if (this.denoiser) {
       gate.connect(this.denoiser)
@@ -320,11 +319,10 @@ export class VoiceEngine {
   private async startVad(ctx: AudioContext) {
     if (!this.cleanDest) return
     const cleanStream = this.cleanDest.stream
-
     ortEnv.wasm.numThreads = 1
     ortEnv.wasm.proxy = false
-
     const gate = this.gate
+
     try {
       const vad = await MicVAD.new({
         audioContext: ctx,
@@ -354,8 +352,7 @@ export class VoiceEngine {
       this.vadReady = true
       this.onVadReady?.(true)
     } catch (err) {
-      // The pipeline still works; the worklet falls back to an energy VAD.
-      console.warn('Silero VAD unavailable, falling back to energy VAD:', err)
+      console.warn('Silero VAD unavailable, using energy VAD:', err)
       this.vadReady = false
       this.onVadReady?.(false)
     }
@@ -365,7 +362,11 @@ export class VoiceEngine {
     if (!this.ctx || kind === this.denoiserKind) return
     this.denoiserKind = kind
     void this.prepareDenoiser(this.ctx, kind).then((node) => {
-      this.denoiser?.disconnect()
+      try {
+        this.denoiser?.disconnect()
+      } catch {
+        /* noop */
+      }
       this.denoiser = node
       this.rewire()
     })
@@ -377,73 +378,65 @@ export class VoiceEngine {
   }
 
   setMuted(muted: boolean) {
+    this.muted = muted
     this.gate?.port.postMessage({ type: 'mute', value: muted })
   }
 
-  /** Attach a hidden <audio> element so output can be routed to a helmet/earbuds. */
-  attachOutput(el: HTMLAudioElement) {
-    this.outputEl = el
-    this.applyOutput()
-  }
-
   setMonitor(on: boolean) {
-    this.monitoring = on
-    this.applyOutput()
-  }
-
-  private monitoring = false
-
-  private applyOutput() {
-    const el = this.outputEl
-    if (!el) return
-    if (this.monitoring) {
-      el.srcObject = this.cleanDest?.stream ?? null
-      void el.play().catch(() => {})
-    } else {
-      el.srcObject = null
-      el.pause()
-    }
+    if (!this.monitorGain || !this.ctx) return
+    this.monitorGain.gain.setTargetAtTime(on ? 1 : 0, this.ctx.currentTime, 0.05)
   }
 
   async setOutputDevice(deviceId: string) {
-    const el = this.outputEl as (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }) | null
-    if (!el) return
+    const el = this.outEl as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }
     if (typeof el.setSinkId !== 'function') {
-      throw new Error('This browser cannot select an output device.')
+      throw new Error('This browser cannot pick an output device.')
     }
     await el.setSinkId(deviceId)
+  }
+
+  /** Switching the mic in place, without tearing down the graph. */
+  async setInputDevice(deviceId: string) {
+    const track = this.stream?.getAudioTracks()[0]
+    if (!track) throw new Error('No microphone is open.')
+    await track.applyConstraints({ deviceId: { exact: deviceId } })
+  }
+
+  getGraph() {
+    return {
+      ctx: this.ctx,
+      programBus: this.programBus,
+      cleanStream: this.cleanDest?.stream ?? null,
+      micStream: this.stream,
+    }
   }
 
   getAnalysers() {
     return { input: this.analyserIn, output: this.analyserOut }
   }
 
-  getCleanStream(): MediaStream | null {
-    return this.cleanDest?.stream ?? null
-  }
-
   getLatencyBudget() {
     if (!this.ctx) return null
     return {
       base: this.ctx.baseLatency ?? 0,
-      output: (this.ctx as AudioContext & { outputLatency?: number }).outputLatency ?? 0,
       sampleRate: this.ctx.sampleRate,
     }
   }
 
   async stop() {
     try {
-      this.vad?.destroy()
+      await this.vad?.destroy()
     } catch {
       /* noop */
     }
     this.vad = null
     this.vadReady = false
 
-    if (this.outputEl) {
-      this.outputEl.srcObject = null
-      this.outputEl.pause()
-    }
+    this.music?.dispose()
+    this.music = null
+
+    this.outEl.pause()
+    this.outEl.srcObject = null
 
     this.stream?.getTracks().forEach((t) => t.stop())
     this.stream = null
@@ -458,7 +451,9 @@ export class VoiceEngine {
     this.gate = null
     this.denoiser = null
     this.cleanDest = null
-    this.rawDest = null
+    this.programBus = null
+    this.programDest = null
+    this.monitorGain = null
     this.sink = null
     this.analyserIn = null
     this.analyserOut = null
