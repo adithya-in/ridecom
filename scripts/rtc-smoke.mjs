@@ -67,12 +67,18 @@ try {
   await host.getByRole('button', { name: /host a ride/i }).click()
   await host.locator('.live-pill').waitFor({ timeout: 30000 })
 
-  await host.waitForFunction(() => Boolean(window.__ridecomOffer), null, { timeout: 30000 })
-  const offer = await host.evaluate(() => window.__ridecomOffer)
+  // The room relay may already have taken over; this test drives the raw
+  // session, so create an invite directly if the QR path was not used.
+  const offer = await host.evaluate(async () => {
+    if (window.__ridecomOffer) return window.__ridecomOffer
+    return await window.__ridecomSession.createInvite()
+  })
   if (!offer) throw new Error('host produced no invite code')
 
   const rider = await makePage('Meera')
   await rider.getByRole('button', { name: /join a ride/i }).click()
+  // Take the QR branch so this test owns the session instead of the room relay.
+  await rider.getByRole('button', { name: /join with a qr code instead/i }).click()
   await rider.locator('.link-screen').waitFor({ timeout: 20000 })
 
   const answer = await rider.evaluate(async (code) => window.__ridecomSession.joinWithOffer(code), offer)
@@ -137,11 +143,15 @@ try {
   await host.screenshot({ path: 'smoke-host.png' })
   await rider.screenshot({ path: 'smoke-rider.png' })
 
-  const sdpInfo = await host.evaluate(() => {
+  const sdpInfo = await host.evaluate((code) => {
     const p = [...window.__ridecomSession.peers.values()][0]
     const raw = p.pc.localDescription.sdp
-    return { len: raw.length, cands: (raw.match(/a=candidate/g) || []).length, prefix: window.__ridecomOffer.slice(0, 2) }
-  })
+    return {
+      len: raw.length,
+      cands: (raw.match(/a=candidate/g) || []).length,
+      prefix: code.slice(0, 2),
+    }
+  }, offer)
   console.log('invite / answer :', offer.length, '/', answer.length, 'chars')
   console.log('raw sdp         :', sdpInfo.len, 'candidates:', sdpInfo.cands, 'prefix:', sdpInfo.prefix)
   console.log('host roster     :', hostRoster.join(' / '))

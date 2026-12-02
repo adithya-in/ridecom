@@ -11,12 +11,16 @@ import {
 } from './audio/engine'
 import { MicStatus, MuteButton, Roster, VoiceOverMusic } from './components/ride'
 import { Qr, Scanner, Sheet } from './components/sheet'
+import { LOBBY_TOPIC, Relay, newRoomId, type RoomAnnouncement } from './rtc/relay'
+import { HostRoom, JoinRoom } from './rtc/rooms'
 import { RideSession, type RosterEntry } from './rtc/session'
 import { JoinLink } from './screens/link'
+import { Rooms } from './screens/rooms'
 import { Lobby } from './screens/lobby'
 import { Segmented, Slider, Switch } from './components/ui'
 
-type Phase = 'lobby' | 'joining' | 'ride'
+type Phase = 'lobby' | 'rooms' | 'joining' | 'ride'
+type RelayState = 'connecting' | 'ready' | 'offline'
 type SheetKind = null | 'invite' | 'devices' | 'voice' | 'scan-offer' | 'scan-answer'
 
 const EMPTY_METER: MeterFrame = {
@@ -78,6 +82,12 @@ export default function App() {
 
   const [boost, setBoost] = useState<VoiceBoostMode>(() => load('ridecom.boost', 'balanced'))
 
+  const [relayState, setRelayState] = useState<RelayState>('connecting')
+  const [rooms, setRooms] = useState<RoomAnnouncement[]>([])
+  const [roomId, setRoomId] = useState<string | null>(null)
+  const [joinMode, setJoinMode] = useState<'qr' | 'room'>('qr')
+  const [pendingRoom, setPendingRoom] = useState<RoomAnnouncement | null>(null)
+
   const [sheet, setSheet] = useState<SheetKind>(null)
   const [offer, setOffer] = useState<string | null>(null)
   const [answer, setAnswer] = useState<string | null>(null)
@@ -88,6 +98,9 @@ export default function App() {
   const [outputId, setOutputId] = useState<string>('')
 
   const sessionRef = useRef<RideSession | null>(null)
+  const relayRef = useRef<Relay | null>(null)
+  const hostRoomRef = useRef<HostRoom | null>(null)
+  const joinRoomRef = useRef<JoinRoom | null>(null)
   const scanTarget = useRef<'offer' | 'answer'>('offer')
 
   /* ------------------------------------------------------------- engine --- */
@@ -144,6 +157,36 @@ export default function App() {
     sessionRef.current?.setLocalState({ speaking: meter.speaking === 1, muted })
   }, [meter.speaking, muted])
 
+  // Live room list while the rider is choosing.
+  useEffect(() => {
+    if (phase !== 'rooms') return
+    const relay = relayRef.current
+    if (!relay) return
+    const seen = new Map<string, RoomAnnouncement>()
+    const push = () => setRooms([...seen.values()].sort((a, b) => b.ts - a.ts))
+    const onRoom = (msg: Record<string, unknown>) => {
+      const r = msg as unknown as RoomAnnouncement
+      if (!r?.id || typeof r.ts !== 'number') return
+      seen.set(r.id, r)
+      push()
+    }
+    relay.subscribe(LOBBY_TOPIC, onRoom)
+    const tick = window.setInterval(() => {
+      const now = Date.now()
+      for (const [id, r] of seen) if (now - r.ts > 8000) seen.delete(id)
+      push()
+    }, 2500)
+    return () => {
+      relay.unsubscribe(LOBBY_TOPIC, onRoom)
+      window.clearInterval(tick)
+    }
+  }, [phase])
+
+  // Keep the room card's rider count fresh.
+  useEffect(() => {
+    hostRoomRef.current?.refresh()
+  }, [roster.length])
+
   /* -------------------------------------------------------------- start --- */
 
   const wireSession = useCallback((s: RideSession) => {
@@ -166,6 +209,20 @@ export default function App() {
     await refreshDevices()
   }, [engine, capture, params, denoiser, refreshDevices, boost])
 
+  const bootRelay = useCallback(async (): Promise<Relay | null> => {
+    const relay = relayRef.current ?? new Relay()
+    relayRef.current = relay
+    setRelayState('connecting')
+    try {
+      await relay.connect()
+      setRelayState('ready')
+      return relay
+    } catch {
+      setRelayState('offline')
+      return null
+    }
+  }, [])
+
   const beginHost = useCallback(async () => {
     setBusy(true)
     setError(null)
@@ -177,18 +234,29 @@ export default function App() {
       sessionRef.current = s
       setRole('host')
       setPhase('ride')
-      const code = await s.createInvite()
-      setOffer(code)
-      setSheet('invite')
+
+      const relay = await bootRelay()
+      if (relay) {
+        const id = newRoomId()
+        const host = new HostRoom(relay, s, s.name, id)
+        host.start()
+        hostRoomRef.current = host
+        setRoomId(id)
+      } else {
+        // No relay reachable: fall back to carrying the offer by QR.
+        const code = await s.createInvite()
+        setOffer(code)
+        setSheet('invite')
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
       setBusy(false)
     }
-  }, [bootEngine, engine, name, wireSession])
+  }, [bootEngine, bootRelay, engine, name, wireSession])
 
-  const beginJoin = useCallback(async () => {
-    setBusy(true)
+  const startQrJoin = useCallback(async () => {
+    setJoinMode('qr')
     setError(null)
     try {
       await bootEngine()
@@ -203,10 +271,56 @@ export default function App() {
       setSheet('scan-offer')
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
+    }
+  }, [bootEngine, engine, name, wireSession])
+
+
+  const beginJoin = useCallback(async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      const relay = await bootRelay()
+      if (relay) {
+        setJoinMode('room')
+        setPhase('rooms')
+        return
+      }
+      await startQrJoin()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
     } finally {
       setBusy(false)
     }
-  }, [bootEngine, engine, name, wireSession])
+  }, [bootRelay, startQrJoin])
+
+  const joinRoom = useCallback(
+    async (room: RoomAnnouncement) => {
+      setBusy(true)
+      setError(null)
+      setPendingRoom(room)
+      setJoinMode('room')
+      try {
+        await bootEngine()
+        const s = new RideSession(engine, 'rider')
+        s.name = name.trim() || 'Rider'
+        wireSession(s)
+        sessionRef.current = s
+        setRole('rider')
+        setStatus(`connecting to ${room.host}`)
+        setPhase('joining')
+        const relay = relayRef.current
+        if (!relay) throw new Error('Lost the relay.')
+        const jr = new JoinRoom(relay, s, room.id)
+        joinRoomRef.current = jr
+        jr.start()
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err))
+      } finally {
+        setBusy(false)
+      }
+    },
+    [bootEngine, engine, name, wireSession],
+  )
 
   const beginSolo = useCallback(async () => {
     setBusy(true)
@@ -223,6 +337,15 @@ export default function App() {
   }, [bootEngine])
 
   const leave = useCallback(async () => {
+    hostRoomRef.current?.stop()
+    hostRoomRef.current = null
+    joinRoomRef.current?.stop()
+    joinRoomRef.current = null
+    relayRef.current?.close()
+    relayRef.current = null
+    setRoomId(null)
+    setRooms([])
+    setPendingRoom(null)
     sessionRef.current?.dispose()
     sessionRef.current = null
     setRoster([])
@@ -365,7 +488,40 @@ export default function App() {
     )
   }
 
+  if (phase === 'rooms') {
+    return (
+      <div className="shell">
+        <Rooms
+          rooms={rooms}
+          status={relayState}
+          onJoin={(room) => void joinRoom(room)}
+          onUseQr={() => void startQrJoin()}
+          onCancel={() => void leave()}
+        />
+      </div>
+    )
+  }
+
   if (phase === 'joining') {
+    if (joinMode === 'room') {
+      return (
+        <div className="shell">
+          <div className="link-screen">
+            <header className="link-head">
+              <button type="button" className="text-btn back" onClick={() => void leave()}>
+                ← Cancel
+              </button>
+              <h1>Joining {pendingRoom?.host ?? 'ride'}</h1>
+              <p>Handshaking over the hotspot. This takes a second.</p>
+            </header>
+            <div className="link-status">
+              <span className="spinner" aria-hidden="true" />
+              {status || 'connecting'}
+            </div>
+          </div>
+        </div>
+      )
+    }
     return (
       <div className="shell">
         <JoinLink
@@ -392,7 +548,9 @@ export default function App() {
           <span className="live-sep">·</span>
           {displayRoster.length} {displayRoster.length === 1 ? 'rider' : 'riders'}
         </div>
-        <button type="button" className="icon-btn" onClick={() => setSheet('voice')} aria-label="Settings">
+        <div className="ride-bar-right">
+          {role === 'host' && roomId && <span className="room-chip">{roomId}</span>}
+          <button type="button" className="icon-btn" onClick={() => setSheet('voice')} aria-label="Settings">
           <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="1.7" />
             <path
@@ -401,7 +559,8 @@ export default function App() {
               strokeWidth="1.4"
             />
           </svg>
-        </button>
+          </button>
+        </div>
       </header>
 
       {error && (
@@ -414,7 +573,7 @@ export default function App() {
         <Roster
           riders={displayRoster}
           onAddRider={() => void addRider()}
-          canAdd={role === 'host'}
+          canAdd={role === 'host' && !roomId}
         />
 
         <MicStatus meter={meter} muted={muted} />

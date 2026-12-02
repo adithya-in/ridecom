@@ -15,7 +15,7 @@ your devices, and music that gets out of the way when somebody speaks.
 
 | | |
 |---|---|
-| **Host / join** | Host shows a QR, rider scans it, host scans the reply. Pure SDP over QR — no signalling server, works with no internet |
+| **Host / join** | Host starts a ride, riders see it in a list and tap. Costs a few bytes of internet for discovery; falls back to QR when there is none |
 | **Star topology** | The host mixes every rider into every other rider's stream (N−1 summing). Mesh would break on hotspots with AP isolation |
 | **Mute** | Big glove-sized button. Propagates to everyone's roster in ~120 ms |
 | **Devices** | Pick the helmet/earbud output and the mic explicitly, because Chrome often keeps the phone's own mic |
@@ -42,6 +42,66 @@ unavailable. This is the headset's limitation, not the app's — but it means
 "music plus intercom" sounds like a phone call, not like Spotify.
 
 ---
+
+## Music from another app
+
+Your music keeps playing from its own app. This app does not play music and does
+not try to control it.
+
+Since the browser cannot duck another app, the lever left is the voice itself.
+"Voice over music" sits on the playback path and processes everything we play:
+
+| Stage | Effect |
+|---|---|
+| High-pass 110–130 Hz | removes mud and rumble that masks consonants |
+| Peaking +4 to +6.5 dB @ 2.6 kHz | presence lift, where intelligibility lives |
+| Compressor, 3:1 to 6:1 | pulls quiet riders up, keeps loud ones in check |
+| Limiter, −3 dBFS | never clips, never startles |
+
+`Off` is raw. `Balanced` is natural. `Cut-through` sits well above music level,
+which is what you want at speed with music on. Measured in the test: a quiet
+probe at −34 dBFS comes out **13× louder** in Cut-through than in Off, with the
+peak held at −10 dBFS by the limiter.
+
+If the music matters more than the helmet's mic, switch the microphone to the
+phone's own in **Devices**: the headset then stays on A2DP and music keeps its
+quality, at the cost of a worse mic position.
+
+## Connecting
+
+Host taps **Host a ride**, riders open the app and see it:
+
+```
+[Rides nearby]
+  (A) Adithya's ride     2 riders · join   [ Join ]
+```
+
+Tap, handshake, in. Offer and answer travel over a small message bus, so joining
+takes about a second.
+
+**Why a bus at all?** A browser cannot listen on a port, cannot enumerate a LAN,
+and cannot open `ws://` from an `https://` page. So two phones on a hotspot with
+no internet have no way to find each other — that is a platform limit, not a
+design choice. Native apps solve it with mDNS and a listening socket; the web
+has no equivalent.
+
+The moment the hotspot shares data — the default on Android and iOS — a relay
+solves it, and that is what this does. Discovery is a 2.5 s heartbeat to
+`ridecom/v1/lobby`; signalling is `ridecom/v1/room/<id>`. Nothing is retained,
+so no stale rooms pile up in the broker.
+
+**No internet?** The relay connection fails in ~4 s, the app says so, and the
+host falls back to the QR handshake, which needs no network at all. Same
+session code underneath, different delivery.
+
+The default broker is a public test one. Point it at your own:
+
+```bash
+VITE_SIGNAL_URL=wss://your-broker.example:8884/mqtt npm run build
+```
+
+Audio still never touches the internet: `iceServers` is empty and only host
+candidates are used, because everyone is on the same subnet.
 
 ## Music from another app
 
@@ -155,7 +215,8 @@ instead" fields.
 ### Tests
 
 ```bash
-npm run smoke       # one page: audio graph, models, mute, ducking ramps
+npm run smoke       # one page: audio graph, models, mute, speech boost
+npm run test:room   # host announces, rider sees the room, taps, connects
 npm run test:rtc    # two pages: offer/answer, ICE, roster, mute sync, RTP
 TARGET_URL=https://ridecom-lyart.vercel.app npm run test:rtc
 ```
@@ -188,6 +249,8 @@ Both run headless Chrome with a fake microphone. Note the last limitation below.
 src/audio/worklets/windgate.js   HPF, wind detector, VOX, limiter
 src/audio/engine.ts              AudioContext graph, program bus, voice boost, VAD
 src/rtc/session.ts               host/rider session, star mix, roster channel
+src/rtc/relay.ts                 room discovery + signalling over MQTT
+src/rtc/rooms.ts                 host announce/queue, rider join
 src/rtc/signal.ts                SDP ⇄ deflated base64url ⇄ QR
 src/screens/                     lobby, join
 src/components/                  roster, mute, now-playing, sheets, scanner
