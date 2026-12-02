@@ -14,7 +14,7 @@ import mqtt, { type MqttClient } from 'mqtt'
  * anything real.
  */
 export const SIGNAL_URL =
-  (import.meta.env.VITE_SIGNAL_URL as string | undefined) ?? 'wss://broker.hivemq.com:8884/mqtt'
+  (import.meta.env.VITE_SIGNAL_URL as string | undefined) ?? 'wss://test.mosquitto.org:8081/mqtt'
 
 const NS = 'ridecom/v1'
 export const LOBBY_TOPIC = `${NS}/lobby/+`
@@ -53,10 +53,14 @@ export class Relay {
       })
       this.client = client
 
-      const timer = setTimeout(() => {
+      const fail = (err: Error) => {
         cleanup()
-        reject(new Error('relay timeout'))
-      }, timeoutMs)
+        client.end(true)
+        this.client = null
+        reject(err)
+      }
+
+      const timer = setTimeout(() => fail(new Error('relay timeout')), timeoutMs)
 
       const onConnect = () => {
         cleanup()
@@ -64,8 +68,7 @@ export class Relay {
         resolve()
       }
       const onError = (err: Error) => {
-        cleanup()
-        reject(err)
+        fail(err)
       }
       const cleanup = () => {
         clearTimeout(timer)
@@ -127,10 +130,10 @@ export class Relay {
     }
   }
 
-  publish(topic: string, payload: Record<string, unknown> | '', retain = false) {
+  publish(topic: string, payload: Record<string, unknown> | '', retain = false, qos: 0 | 1 = 0) {
     if (!this.client?.connected) return
     const body = payload === '' ? '' : JSON.stringify(payload)
-    this.client.publish(topic, body, { qos: 0, retain })
+    this.client.publish(topic, body, { qos, retain })
   }
 
   close() {

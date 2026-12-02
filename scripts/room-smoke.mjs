@@ -46,6 +46,9 @@ try {
       permissions: ['microphone', 'camera'],
     })
     page.on('pageerror', (e) => console.log(`[${label} pageerror]`, e.message))
+    page.on('console', (m) => {
+      if (m.type() === 'error' || m.type() === 'warning') console.log(`[${label} ${m.type()}]`, m.text())
+    })
     await page.goto(TARGET, { waitUntil: 'networkidle' })
     await page.getByPlaceholder('Rider').fill(label)
     return page
@@ -62,7 +65,17 @@ try {
   await rider.getByRole('button', { name: /join a ride/i }).click()
 
   const card = rider.locator('.room-card').first()
-  await card.waitFor({ timeout: 30000 })
+  try {
+    await card.waitFor({ timeout: 20000 })
+  } catch {
+    const on = await rider.evaluate(() => ({
+      rooms: !!document.querySelector('.rooms-screen'),
+      link: !!document.querySelector('.link-screen'),
+      relay: window.__relayState ?? null,
+    }))
+    console.log('rider stuck on:', JSON.stringify(on))
+    throw new Error('room card never appeared')
+  }
   const cardText = (await card.innerText()).replace(/\s+/g, ' ')
   console.log('room card   :', cardText)
 

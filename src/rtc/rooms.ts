@@ -7,13 +7,19 @@ import type { RideSession } from './session'
  */
 export class HostRoom {
   private queue: { id: string; name: string }[] = []
+  private seen = new Set<string>()
+  private currentId: string | null = null
   private busy = false
   private heartbeat: number | null = null
   private answerTimer: number | null = null
   private active = false
   private readonly onMessage = (msg: Record<string, unknown>) => {
     if (msg.t === 'join') {
-      this.queue.push({ id: String(msg.id ?? ''), name: String(msg.name ?? 'Rider') })
+      const id = String(msg.id ?? '')
+      // Riders retry until they get an offer; only queue each one once.
+      if (!id || this.seen.has(id)) return
+      this.seen.add(id)
+      this.queue.push({ id, name: String(msg.name ?? 'Rider') })
       void this.next()
     } else if (msg.t === 'answer') {
       this.finishAnswer(String(msg.sdp ?? ''))
@@ -65,16 +71,22 @@ export class HostRoom {
     const job = this.queue.shift()
     if (!job) return
     this.busy = true
+    this.currentId = job.id
     try {
       const offer = await this.session.createInvite()
-      this.relay.publish(roomTopic(this.roomId), { t: 'offer', to: job.id, sdp: offer })
+      // QoS 1: a dropped offer means a rider waits forever.
+      this.relay.publish(roomTopic(this.roomId), { t: 'offer', to: job.id, sdp: offer }, false, 1)
       this.answerTimer = window.setTimeout(() => {
         this.answerTimer = null
         this.busy = false
+        if (this.currentId) this.seen.delete(this.currentId)
+        this.currentId = null
         void this.next()
       }, 12000)
     } catch {
       this.busy = false
+      this.seen.delete(job.id)
+      this.currentId = null
     }
   }
 
@@ -84,6 +96,8 @@ export class HostRoom {
       this.answerTimer = null
     }
     this.busy = false
+    if (this.currentId) this.seen.delete(this.currentId)
+    this.currentId = null
     if (sdp) void this.session.acceptAnswer(sdp).catch(() => {})
     void this.next()
   }
@@ -101,10 +115,17 @@ export class HostRoom {
 /** Rider side: asks a room for an offer, answers it, and waits. */
 export class JoinRoom {
   private active = false
+  private gotOffer = false
+  private retry: number | null = null
   private readonly onMessage = (msg: Record<string, unknown>) => {
-    if (!this.active) return
+    if (!this.active || this.gotOffer) return
     if (msg.t !== 'offer') return
     if (msg.to && msg.to !== this.session.meId) return
+    this.gotOffer = true
+    if (this.retry !== null) {
+      window.clearInterval(this.retry)
+      this.retry = null
+    }
     void this.answer(String(msg.sdp ?? ''))
   }
 
@@ -121,30 +142,40 @@ export class JoinRoom {
   start() {
     this.active = true
     this.relay.subscribe(roomTopic(this.roomId), this.onMessage)
-    this.relay.publish(roomTopic(this.roomId), {
-      t: 'join',
-      id: this.session.meId,
-      name: this.session.name,
-    })
+    this.request()
+    // Keep asking until an offer lands. The host dedupes by rider id, so a
+    // retry that crosses an offer already in flight is harmless.
+    this.retry = window.setInterval(() => {
+      if (!this.active || this.gotOffer) return
+      this.request()
+    }, 2500)
+  }
+
+  private request() {
+    this.relay.publish(
+      roomTopic(this.roomId),
+      { t: 'join', id: this.session.meId, name: this.session.name },
+      false,
+      1,
+    )
   }
 
   private async answer(offer: string) {
     if (!offer) return
     try {
       const reply = await this.session.joinWithOffer(offer)
-      this.relay.publish(roomTopic(this.roomId), { t: 'answer', sdp: reply })
+      this.relay.publish(roomTopic(this.roomId), { t: 'answer', sdp: reply }, false, 1)
     } catch {
       // A malformed or stale offer: ask again so the host reissues one.
-      this.relay.publish(roomTopic(this.roomId), {
-        t: 'join',
-        id: this.session.meId,
-        name: this.session.name,
-      })
+      this.gotOffer = false
+      this.request()
     }
   }
 
   stop() {
     this.active = false
+    if (this.retry !== null) window.clearInterval(this.retry)
+    this.retry = null
     this.relay.unsubscribe(roomTopic(this.roomId), this.onMessage)
   }
 }

@@ -213,14 +213,18 @@ export default function App() {
     const relay = relayRef.current ?? new Relay()
     relayRef.current = relay
     setRelayState('connecting')
-    try {
-      await relay.connect()
-      setRelayState('ready')
-      return relay
-    } catch {
-      setRelayState('offline')
-      return null
+    // Public brokers drop connections; one retry before falling back to QR.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await relay.connect(5000)
+        setRelayState('ready')
+        return relay
+      } catch {
+        /* try again, then fall back */
+      }
     }
+    setRelayState('offline')
+    return null
   }, [])
 
   const beginHost = useCallback(async () => {

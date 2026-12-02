@@ -94,7 +94,9 @@ so no stale rooms pile up in the broker.
 host falls back to the QR handshake, which needs no network at all. Same
 session code underneath, different delivery.
 
-The default broker is a public test one. Point it at your own:
+The default is `test.mosquitto.org` (public, for testing). HiveMQ's public
+broker dropped ~40% of connections under test, which is why it is not the
+default. Point it at your own:
 
 ```bash
 VITE_SIGNAL_URL=wss://your-broker.example:8884/mqtt npm run build
