@@ -79,6 +79,7 @@ try {
   const cardText = (await card.innerText()).replace(/\s+/g, ' ')
   console.log('room card   :', cardText)
 
+  await rider.screenshot({ path: 'smoke-rooms.png' })
   await card.click()
 
   await host.locator('.rider').nth(1).waitFor({ timeout: 40000 })
@@ -97,8 +98,7 @@ try {
   await rider.getByRole('button', { name: /settings/i }).click()
   await sleep(500)
   await rider.getByRole('button', { name: /end ride/i }).click()
-  await sleep(800)
-  await rider.screenshot({ path: 'smoke-rooms.png' })
+  await sleep(600)
 
   console.log('host roster :', hostRoster.join(' / '))
   console.log('rider roster:', riderRoster.join(' / '))

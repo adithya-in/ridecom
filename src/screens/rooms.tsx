@@ -57,7 +57,7 @@ export function Rooms({
                 <span className="room-text">
                   <span className="room-name">{room.host}’s ride</span>
                   <span className="room-sub">
-                    {room.riders} {room.riders === 1 ? 'rider' : 'riders'} · join
+                    {room.riders} {room.riders === 1 ? 'rider' : 'riders'} on this hotspot
                   </span>
                 </span>
                 <span className="room-join">Join</span>
