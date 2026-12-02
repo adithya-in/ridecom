@@ -15,7 +15,8 @@
     "smoke": "node scripts/smoke.mjs",
     "postinstall": "node scripts/copy-assets.mjs",
     "test:rtc": "node scripts/rtc-smoke.mjs",
-    "test:room": "node scripts/room-smoke.mjs"
+    "test:room": "node scripts/room-smoke.mjs",
+    "test:audio": "node scripts/audio-e2e.mjs"
   },
   "dependencies": {
     "@ricky0123/vad-web": "^0.0.31",

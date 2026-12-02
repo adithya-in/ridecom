@@ -18,6 +18,25 @@ const RTC_CONFIG: RTCConfiguration = { iceServers: [], iceCandidatePoolSize: 0 }
 const randomId = () => Math.random().toString(36).slice(2, 9)
 
 /**
+ * Chrome receives RTP for a remote track but never starts the audio receive
+ * stream — jitterBufferEmittedCount stays at 0 and the track decodes to silence —
+ * unless the track is attached to a media element sink. A MediaStreamAudioSource
+ * node alone is not enough. So every remote track gets a muted element purely to
+ * turn the decoder on, while the audible path still goes through the AudioContext
+ * and the voice-over-music chain.
+ */
+function startReceivePipeline(track: MediaStreamTrack): HTMLAudioElement {
+  const el = new Audio()
+  el.srcObject = new MediaStream([track])
+  el.volume = 0
+  el.autoplay = true
+  el.muted = true
+  el.setAttribute('playsinline', 'true')
+  void el.play().catch(() => {})
+  return el
+}
+
+/**
  * Drop IPv6 candidates before encoding. A ride happens on one IPv4 hotspot, and
  * every candidate line is a few dozen bytes of QR density; IPv6 only makes the
  * code harder to scan.
@@ -78,6 +97,7 @@ interface HostPeer {
   dc: RTCDataChannel | null
   mix: MediaStreamAudioDestinationNode
   remoteSrc: MediaStreamAudioSourceNode | null
+  sink: HTMLAudioElement | null
 }
 
 interface RiderConn {
@@ -98,6 +118,7 @@ export class RideSession {
   private peers = new Map<string, HostPeer>()
   private pending: HostPeer | null = null
   private rider: RiderConn | null = null
+  private riderSink: HTMLAudioElement | null = null
   private localState = { speaking: false, muted: false }
   private selfMix: GainNode | null = null
   private localSrc: MediaStreamAudioSourceNode | null = null
@@ -154,6 +175,7 @@ export class RideSession {
       dc: null,
       mix,
       remoteSrc: null,
+      sink: null,
     }
 
     pc.addTrack(mix.stream.getAudioTracks()[0], mix.stream)
@@ -211,6 +233,12 @@ export class RideSession {
     }
     const src = ctx.createMediaStreamSource(new MediaStream([track]))
     peer.remoteSrc = src
+    try {
+      peer.sink?.pause()
+    } catch {
+      /* noop */
+    }
+    peer.sink = startReceivePipeline(track)
 
     // Every other rider hears this one; the host hears it directly.
     for (const other of this.peers.values()) {
@@ -264,6 +292,8 @@ export class RideSession {
     pc.ontrack = (ev) => {
       const src = ctx.createMediaStreamSource(new MediaStream([ev.track]))
       src.connect(programBus)
+      this.riderSink?.pause()
+      this.riderSink = startReceivePipeline(ev.track)
       this.log('host mix attached')
     }
     pc.ondatachannel = (ev) => {
@@ -368,6 +398,8 @@ export class RideSession {
         p.dc?.close()
         p.pc.close()
         p.remoteSrc?.disconnect()
+        p.sink?.pause()
+        p.sink = null
         p.mix.disconnect()
       } catch {
         /* noop */
@@ -382,6 +414,8 @@ export class RideSession {
       } catch {
         /* noop */
       }
+      this.riderSink?.pause()
+      this.riderSink = null
       this.rider = null
     }
     try {

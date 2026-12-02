@@ -220,6 +220,7 @@ instead" fields.
 npm run smoke       # one page: audio graph, models, mute, speech boost
 npm run test:room   # host announces, rider sees the room, taps, connects
 npm run test:rtc    # two pages: offer/answer, ICE, roster, mute sync, RTP
+npm run test:audio  # two tabs, a 440 Hz probe, measured at every node both ways
 TARGET_URL=https://ridecom-lyart.vercel.app npm run test:rtc
 ```
 
@@ -229,6 +230,12 @@ Both run headless Chrome with a fake microphone. Note the last limitation below.
 
 ## Known limits
 
+- **A Chrome gotcha worth keeping.** A remote WebRTC audio track wired only into
+  a `MediaStreamAudioSourceNode` is received but never decoded:
+  `jitterBufferEmittedCount` stays at 0 and the track is silent. Chrome needs a
+  media-element sink. Every remote track is attached to a muted `<audio>`
+  element to start the decoder, while the audible path still runs through the
+  AudioContext and the voice chain.
 - **Audibility cannot be verified headless.** Received WebRTC audio decodes to
   silence in headless Chrome on macOS, even for a plain `getUserMedia` track
   across two separate browser processes. The test therefore asserts on
